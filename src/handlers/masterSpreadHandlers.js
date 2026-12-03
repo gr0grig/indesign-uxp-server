@@ -1,342 +1,187 @@
-/**
- * Master spread management handlers
- */
-import { ScriptExecutor } from '../core/scriptExecutor.js';
-import { formatResponse, formatErrorResponse } from '../utils/stringUtils.js';
-import { colorResolverSnippet } from '../utils/colorUtils.js';
-import { mmToPt, withPointsUnitsSnippet } from '../utils/geometryUtils.js';
+import {ScriptExecutor} from '../core/scriptExecutor.js';
+import {formatResponse} from '../utils/stringUtils.js';
+import {resolveSwatch} from '../utils/colorUtils.js';
+
+// Runs inside InDesign. Return only plain data from the UXP object model.
+async function masterCommand(action, a, swatch) {
+    if (!app.documents.length) throw Error('Open a document first');
+    const doc=app.activeDocument, masters=doc.masterSpreads, I=require('indesign');
+    const items=collection=>Array.from({length:collection.length},(_,i)=>collection.item(i));
+    function master(value) {
+        if (Number.isInteger(value) && value>=0 && value<masters.length) return masters.itemByID(masters.item(value).id);
+        if (typeof value==='string' && value.trim()) {
+            const full=masters.itemByName(value);
+            if (full.isValid) return masters.itemByID(full.id);
+            const matches=items(masters).filter(m=>m.baseName===value);
+            if (matches.length===1) return masters.itemByID(matches[0].id);
+            if (matches.length>1) throw Error('Ambiguous parent name; use the full prefixed name: '+value);
+        }
+        throw Error('Parent spread not found: '+value);
+    }
+    function uiColor(input) {
+        const name=input.trim();
+        const rgb=name.replace(/^\[|\]$/g,'').split(',').map(s=>s.trim());
+        if (rgb.length===3 && rgb.every(v=>v!=='' && Number.isFinite(+v) && +v>=0 && +v<=255)) return rgb.map(Number);
+        const value=I.UIColors[name.toUpperCase()];
+        if (value==null) throw Error('Unknown UI color: '+name);
+        return value;
+    }
+    function info(m) {
+        return {name:m.name,namePrefix:m.namePrefix,baseName:m.baseName,showMasterItems:m.showMasterItems,
+            pageColor:String(m.pageColor),pages:m.pages.length,index:m.index,id:m.id};
+    }
+    if (action==='list') return {success:true,masterSpreads:items(masters).map(info),count:masters.length};
+    if (action==='create') {
+        const props={baseName:a.baseName??a.name,showMasterItems:a.showMasterItems??true};
+        if (!props.baseName?.trim()) throw Error('Provide a parent name');
+        if (a.namePrefix!==undefined) props.namePrefix=a.namePrefix;
+        if (a.pageColor!==undefined) props.pageColor=uiColor(a.pageColor);
+        const m=masters.add();
+        try {m.properties=props;return {success:true,...info(m)};}
+        catch (error) {m.remove();throw error;}
+    }
+    const selector=a.masterName??a.name??a.masterIndex;
+    const none=action==='apply' && (selector==='[None]' || selector==='[Без шаблона]');
+    const m=none?null:master(selector);
+    if (action==='info') return {success:true,...info(m),counts:{pages:m.pages.length,textFrames:m.textFrames.length,
+        rectangles:m.rectangles.length,ovals:m.ovals.length,polygons:m.polygons.length,groups:m.groups.length,
+        guides:m.guides.length,allPageItems:m.allPageItems.length}};
+    if (action==='delete') {
+        const deletedName=m.name;
+        m.remove();
+        return {success:true,deletedName};
+    }
+    if (action==='duplicate') {
+        const pos=a.position??'AT_END';
+        if (!['AT_END','AT_BEGINNING','BEFORE','AFTER'].includes(pos)) throw Error('Invalid parent position');
+        const relative=pos==='BEFORE'||pos==='AFTER';
+        const ref=relative?master(a.referenceMaster??selector):undefined;
+        if (a.newName!==undefined && !a.newName.trim()) throw Error('Provide a new parent name');
+        const copy=m.duplicate(I.LocationOptions[pos],ref);
+        try {
+            if (a.newName!==undefined) copy.baseName=a.newName;
+            return {success:true,...info(copy)};
+        } catch (error) {copy.remove();throw error;}
+    }
+    if (action==='apply') {
+        const range=(a.pageRange??'all').trim(), pages=doc.pages, selected=new Set();
+        if (range.toLowerCase()==='all') {
+            for(let i=0;i<pages.length;i++) selected.add(i);
+        } else for(const token of range.split(',')) {
+            const match=/^\s*(\d+)\s*(?:[-–]\s*(\d+)\s*)?$/.exec(token);
+            if (!match) throw Error('Invalid page range: '+token);
+            const start=Number(match[1]),end=Number(match[2]??match[1]);
+            if (start<1 || end<start || end>pages.length) throw Error('Page range outside document: '+token);
+            for(let n=start;n<=end;n++) selected.add(n-1);
+        }
+        const previous=[];
+        try {
+            for(const i of selected) {
+                const page=pages.item(i),prior=page.appliedMaster;
+                page.appliedMaster=m??I.NothingEnum.NOTHING;
+                previous.push([page,prior]);
+            }
+        } catch (error) {
+            for(const [page,prior] of previous.reverse()) page.appliedMaster=prior??I.NothingEnum.NOTHING;
+            throw error;
+        }
+        return {success:true,masterName:m?.name??'[None]',appliedCount:selected.size};
+    }
+    if (action==='guides') {
+        const rows=a.numberOfRows??0, columns=a.numberOfColumns??0, rowGap=a.rowGutter??5, colGap=a.columnGutter??5;
+        if (![rows,columns].every(n=>Number.isInteger(n)&&n>=0) || ![rowGap,colGap].every(n=>Number.isFinite(n)&&n>=0)) throw Error('Invalid grid dimensions');
+        const color=uiColor(a.guideColor??'BLUE');
+        const layer=a.layerName===undefined?doc.activeLayer:doc.layers.itemByName(a.layerName);
+        if(!layer.isValid || layer.locked) throw Error('Guide layer missing or locked');
+        const old=items(m.guides).map(g=>g.id);
+        if(a.removeExisting && old.some(id=>{const g=m.guides.itemByID(id);return g.locked||g.itemLayer.locked;})) throw Error('Cannot replace locked guides');
+        try {m.createGuides(rows,columns,rowGap+' mm',colGap+' mm',color,a.fitMargins??true,false,layer);}
+        catch(error) {
+            for(const id of items(m.guides).map(g=>g.id)) if(!old.includes(id)) m.guides.itemByID(id).remove();
+            throw error;
+        }
+        if(a.removeExisting) for(const id of old) m.guides.itemByID(id).remove();
+        return {success:true,masterName:m.name,rows,columns,guides:m.guides.length};
+    }
+    const pageIndex=a.pageIndex??0;
+    if (!Number.isInteger(pageIndex)||pageIndex<0||pageIndex>=m.pages.length) throw Error('Invalid parent page index');
+    const page=m.pages.item(pageIndex);
+    const x=a.x??10,y=a.y??10,w=a.width??100,h=a.height??50;
+    if (![x,y,w,h].every(Number.isFinite)||w<=0||h<=0) throw Error('Invalid frame bounds');
+    const prefs=app.scriptPreferences,unit=prefs.measurementUnit,created=[];
+    function color(name) {
+        const value=swatch(doc,name,created);
+        if (!value) throw Error('Swatch not found: '+name);
+        return value;
+    }
+    let item;
+    try {
+        prefs.measurementUnit=I.MeasurementUnits.MILLIMETERS;
+        const top=page.bounds[0]+y,left=page.bounds[1]+x;
+        const bounds=[top,left,top+h,left+w];
+        if (action==='text') {
+            if (typeof a.content!=='string') throw Error('Provide frame content');
+            if (a.isPrimaryTextFrame && a.content.length) throw Error('InDesign requires an empty primary text frame');
+            const size=a.fontSize??12;
+            const family=a.fontFamily??'Arial';
+            const style=a.fontStyle==='Normal'?'Regular':a.fontStyle??'Regular';
+            const font=app.fonts.itemByName(family.includes('\t')?family:family+'\t'+style);
+            if (!font.isValid || String(font.status)!=='INSTALLED') throw Error('Font not installed: '+family+' '+style);
+            const alignment=a.alignment??'LEFT_ALIGN';
+            const justification=I.Justification[alignment==='JUSTIFY'?'FULLY_JUSTIFIED':alignment];
+            if (justification==null || !Number.isFinite(size) || size<0.1 || size>1296) throw Error('Invalid text formatting');
+            const fill=color(a.textColor??'Black');
+            item=page.textFrames.add({geometricBounds:bounds});
+            item.contents=a.content.replace(/\r\n|\n/g,'\r');
+            const text=a.content.length?item.parentStory.texts.item(0):item.parentStory.insertionPoints.item(0);
+            text.properties={appliedFont:font,pointSize:size+' pt',fillColor:fill,justification};
+            if (a.isPrimaryTextFrame) {
+                const win=doc.layoutWindows.item(0);
+                if (!win.isValid) throw Error('Open a layout window to set a primary text frame');
+                const prior=win.activePage, selection=Array.from(app.selection);
+                try {
+                    win.activePage=page;
+                    item.select();
+                    const command=app.menuActions.itemByID(6167); // Primary Text Frame
+                    if (!command.isValid || !command.enabled) throw Error('Cannot designate this primary text frame');
+                    await command.invoke();
+                    if (m.primaryTextFrame?.id!==item.id) throw Error('InDesign did not set the primary frame');
+                } finally {
+                    win.activePage=prior;
+                    app.select(selection.length?selection:I.NothingEnum.NOTHING);
+                }
+            }
+        } else {
+            const weight=a.strokeWidth??a.strokeWeight??1, radius=a.cornerRadius??0;
+            if (![weight,radius].every(n=>Number.isFinite(n)&&n>=0)) throw Error('Invalid stroke width or corner radius');
+            const fill=color(a.fillColor??'None'),stroke=color(a.strokeColor??'Black');
+            item=page.rectangles.add({geometricBounds:bounds,fillColor:fill,strokeColor:stroke,strokeWeight:weight+' pt'});
+            for(const corner of ['topLeft','topRight','bottomLeft','bottomRight']) {
+                item[corner+'CornerOption']=radius?I.CornerOptions.ROUNDED_CORNER:I.CornerOptions.NONE;
+                if(radius) item[corner+'CornerRadius']=radius+' mm';
+            }
+        }
+        return {success:true,id:item.id,pageIndex,pageId:page.id,geometricBounds:item.geometricBounds};
+    } catch (error) {
+        if (item?.isValid) item.remove();
+        for(const c of created) if(c.isValid)c.remove();
+        throw error;
+    } finally {prefs.measurementUnit=unit;}
+}
+
+async function run(action,args,title) {
+    const code='return await ('+masterCommand.toString()+')('+JSON.stringify(action)+','+JSON.stringify(args??{})+','+resolveSwatch.toString()+');';
+    return formatResponse(await ScriptExecutor.executeViaUXP(code),title);
+}
 
 export class MasterSpreadHandlers {
-    /**
-     * Create a master spread
-     */
-    static async createMasterSpread(args) {
-        const { name, namePrefix, baseName, showMasterItems = true } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            const masterSpread = doc.masterSpreads.add();
-            masterSpread.showMasterItems = ${showMasterItems};
-            if (${JSON.stringify(name)} !== undefined) masterSpread.baseName = ${JSON.stringify(name)};
-            if (${JSON.stringify(namePrefix)} !== undefined) masterSpread.namePrefix = ${JSON.stringify(namePrefix)};
-            if (${JSON.stringify(baseName)} !== undefined) masterSpread.baseName = ${JSON.stringify(baseName)};
-            return {
-                success: true,
-                name: masterSpread.name,
-                namePrefix: masterSpread.namePrefix,
-                baseName: masterSpread.baseName,
-                id: masterSpread.id
-            };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Create Master Spread")
-            : formatErrorResponse(result?.error || 'Failed to create master spread', "Create Master Spread");
-    }
-
-    /**
-     * List all master spreads
-     */
-    static async listMasterSpreads(args) {
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            const spreads = [];
-            for (let i = 0; i < doc.masterSpreads.length; i++) {
-                const ms = doc.masterSpreads.item(i);
-                spreads.push({
-                    index: i,
-                    name: ms.name,
-                    namePrefix: ms.namePrefix,
-                    baseName: ms.baseName,
-                    showMasterItems: ms.showMasterItems,
-                    pages: ms.pages.length,
-                    id: ms.id
-                });
-            }
-            return { success: true, masterSpreads: spreads, count: spreads.length };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "List Master Spreads")
-            : formatErrorResponse(result?.error || 'Failed to list master spreads', "List Master Spreads");
-    }
-
-    /**
-     * Delete a master spread
-     */
-    static async deleteMasterSpread(args) {
-        const { masterIndex } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${masterIndex} >= doc.masterSpreads.length) return { success: false, error: 'Master spread index out of range' };
-            const masterSpread = doc.masterSpreads.item(${masterIndex});
-            const name = masterSpread.name;
-            masterSpread.remove();
-            return { success: true, deletedName: name };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Delete Master Spread")
-            : formatErrorResponse(result?.error || 'Failed to delete master spread', "Delete Master Spread");
-    }
-
-    /**
-     * Duplicate a master spread
-     */
-    static async duplicateMasterSpread(args) {
-        const { masterIndex, position = 'AT_END', referenceMaster } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${masterIndex} >= doc.masterSpreads.length) return { success: false, error: 'Master spread index out of range' };
-            const { LocationOptions } = require('indesign');
-            const masterSpread = doc.masterSpreads.item(${masterIndex});
-            let newMasterSpread;
-            const pos = ${JSON.stringify(position)};
-            if (pos === 'AT_END') {
-                newMasterSpread = masterSpread.duplicate(LocationOptions.atEnd);
-            } else if (pos === 'AT_BEGINNING') {
-                newMasterSpread = masterSpread.duplicate(LocationOptions.atBeginning);
-            } else if (pos === 'BEFORE' && ${referenceMaster} !== undefined) {
-                newMasterSpread = masterSpread.duplicate(LocationOptions.before, doc.masterSpreads.item(${referenceMaster}));
-            } else if (pos === 'AFTER' && ${referenceMaster} !== undefined) {
-                newMasterSpread = masterSpread.duplicate(LocationOptions.after, doc.masterSpreads.item(${referenceMaster}));
-            } else {
-                newMasterSpread = masterSpread.duplicate(LocationOptions.atEnd);
-            }
-            return {
-                success: true,
-                name: newMasterSpread.name,
-                namePrefix: newMasterSpread.namePrefix,
-                baseName: newMasterSpread.baseName,
-                id: newMasterSpread.id
-            };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Duplicate Master Spread")
-            : formatErrorResponse(result?.error || 'Failed to duplicate master spread', "Duplicate Master Spread");
-    }
-
-    /**
-     * Apply a master spread to pages
-     */
-    static async applyMasterSpread(args) {
-        const { masterName, pageRange } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            const masterSpread = doc.masterSpreads.itemByName(${JSON.stringify(masterName)});
-            if (!masterSpread.isValid) return { success: false, error: 'Master spread not found: ' + ${JSON.stringify(masterName)} };
-            const pages = doc.pages;
-            const pageRange = ${JSON.stringify(pageRange)};
-            let appliedCount = 0;
-            if (pageRange === 'all') {
-                for (let i = 0; i < pages.length; i++) {
-                    pages.item(i).appliedMaster = masterSpread;
-                    appliedCount++;
-                }
-            } else if (pageRange.indexOf('-') !== -1) {
-                const range = pageRange.split('-');
-                const start = parseInt(range[0]) - 1;
-                const end = parseInt(range[1]) - 1;
-                for (let i = start; i <= end && i < pages.length; i++) {
-                    pages.item(i).appliedMaster = masterSpread;
-                    appliedCount++;
-                }
-            } else {
-                const pageIndex = parseInt(pageRange) - 1;
-                if (pageIndex >= 0 && pageIndex < pages.length) {
-                    pages.item(pageIndex).appliedMaster = masterSpread;
-                    appliedCount++;
-                }
-            }
-            return { success: true, masterName: masterSpread.name, appliedCount };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Apply Master Spread")
-            : formatErrorResponse(result?.error || 'Failed to apply master spread', "Apply Master Spread");
-    }
-
-    /**
-     * Create a text frame on a master spread
-     */
-    static async createMasterTextFrame(args) {
-        const {
-            masterName,
-            content,
-            x,
-            y,
-            width,
-            height,
-            fontSize = 12,
-            fontFamily = "Arial",
-            fontStyle = "Normal",
-            alignment = "LEFT_ALIGN"
-        } = args;
-
-        const alignmentMap = {
-            LEFT_ALIGN: 'leftAlign',
-            CENTER_ALIGN: 'centerAlign',
-            RIGHT_ALIGN: 'rightAlign',
-            FULLY_JUSTIFIED: 'fullyJustified'
-        };
-        const uxpAlignment = alignmentMap[alignment] || 'leftAlign';
-        const _xPt = mmToPt(x);
-        const _yPt = mmToPt(y);
-        const _x2Pt = mmToPt(x + width);
-        const _y2Pt = mmToPt(y + height);
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            const masterSpread = doc.masterSpreads.itemByName(${JSON.stringify(masterName)});
-            if (!masterSpread.isValid) return { success: false, error: 'Master spread not found: ' + ${JSON.stringify(masterName)} };
-            const { Justification } = require('indesign');
-            const page = masterSpread.pages.item(0);
-            const textFrame = page.textFrames.add();
-            ${withPointsUnitsSnippet(`textFrame.geometricBounds = [${_yPt}, ${_xPt}, ${_y2Pt}, ${_x2Pt}];`)}
-            textFrame.contents = ${JSON.stringify(content)};
-            textFrame.texts.item(0).pointSize = ${fontSize};
-            try { textFrame.texts.item(0).appliedFont = app.fonts.itemByName(${JSON.stringify(fontFamily)}); } catch(e) {}
-            textFrame.texts.item(0).fontStyle = ${JSON.stringify(fontStyle)};
-            textFrame.texts.item(0).justification = Justification.${uxpAlignment};
-            return {
-                success: true,
-                id: textFrame.id,
-                geometricBounds: textFrame.geometricBounds
-            };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Create Master Text Frame")
-            : formatErrorResponse(result?.error || 'Failed to create master text frame', "Create Master Text Frame");
-    }
-
-    /**
-     * Create a rectangle on a master spread
-     */
-    static async createMasterRectangle(args) {
-        const {
-            masterName,
-            x,
-            y,
-            width,
-            height,
-            fillColor = "[None]",
-            strokeColor = "[Black]",
-            strokeWeight = 1
-        } = args;
-
-        const _xPt = mmToPt(x);
-        const _yPt = mmToPt(y);
-        const _x2Pt = mmToPt(x + width);
-        const _y2Pt = mmToPt(y + height);
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            const masterSpread = doc.masterSpreads.itemByName(${JSON.stringify(masterName)});
-            if (!masterSpread.isValid) return { success: false, error: 'Master spread not found: ' + ${JSON.stringify(masterName)} };
-            const page = masterSpread.pages.item(0);
-            const rectangle = page.rectangles.add();
-            ${withPointsUnitsSnippet(`rectangle.geometricBounds = [${_yPt}, ${_xPt}, ${_y2Pt}, ${_x2Pt}];`)}
-            ${colorResolverSnippet('_fillColor', fillColor)}
-            if (_fillColor) rectangle.fillColor = _fillColor;
-            ${colorResolverSnippet('_strokeColor', strokeColor)}
-            if (_strokeColor) rectangle.strokeColor = _strokeColor;
-            rectangle.strokeWeight = ${strokeWeight};
-            return {
-                success: true,
-                id: rectangle.id,
-                geometricBounds: rectangle.geometricBounds
-            };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Create Master Rectangle")
-            : formatErrorResponse(result?.error || 'Failed to create master rectangle', "Create Master Rectangle");
-    }
-
-    /**
-     * Create guides on a master spread
-     */
-    static async createMasterGuides(args) {
-        const {
-            masterName,
-            numberOfRows = 0,
-            numberOfColumns = 0,
-            rowGutter,
-            columnGutter,
-            guideColor = '[0, 0, 255]',
-            fitMargins = false,
-            removeExisting = false
-        } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            const masterSpread = doc.masterSpreads.itemByName(${JSON.stringify(masterName)});
-            if (!masterSpread.isValid) return { success: false, error: 'Master spread not found: ' + ${JSON.stringify(masterName)} };
-            masterSpread.createGuides(${numberOfRows}, ${numberOfColumns}, ${JSON.stringify(rowGutter || '')}, ${JSON.stringify(columnGutter || '')}, ${guideColor}, ${fitMargins}, ${removeExisting});
-            return { success: true, masterName: masterSpread.name, rows: ${numberOfRows}, columns: ${numberOfColumns} };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Create Master Guides")
-            : formatErrorResponse(result?.error || 'Failed to create master guides', "Create Master Guides");
-    }
-
-    /**
-     * Get master spread information
-     */
-    static async getMasterSpreadInfo(args) {
-        const { masterIndex } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${masterIndex} >= doc.masterSpreads.length) return { success: false, error: 'Master spread index out of range' };
-            const ms = doc.masterSpreads.item(${masterIndex});
-            return {
-                success: true,
-                name: ms.name,
-                namePrefix: ms.namePrefix,
-                baseName: ms.baseName,
-                showMasterItems: ms.showMasterItems,
-                index: ${masterIndex},
-                id: ms.id,
-                counts: {
-                    pages: ms.pages.length,
-                    textFrames: ms.textFrames.length,
-                    rectangles: ms.rectangles.length,
-                    ovals: ms.ovals.length,
-                    polygons: ms.polygons.length,
-                    groups: ms.groups.length,
-                    guides: ms.guides.length,
-                    allPageItems: ms.allPageItems.length
-                }
-            };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Get Master Spread Info")
-            : formatErrorResponse(result?.error || 'Failed to get master spread info', "Get Master Spread Info");
-    }
+    static createMasterSpread(args) {return run('create',args,'Create Master Spread');}
+    static listMasterSpreads() {return run('list',{},'List Master Spreads');}
+    static deleteMasterSpread(args) {return run('delete',args,'Delete Master Spread');}
+    static duplicateMasterSpread(args) {return run('duplicate',args,'Duplicate Master Spread');}
+    static applyMasterSpread(args) {return run('apply',args,'Apply Master Spread');}
+    static createMasterTextFrame(args) {return run('text',args,'Create Master Text Frame');}
+    static createMasterRectangle(args) {return run('rectangle',args,'Create Master Rectangle');}
+    static createMasterGuides(args) {return run('guides',args,'Create Master Guides');}
+    static getMasterSpreadInfo(args) {return run('info',args,'Get Master Spread Info');}
 }

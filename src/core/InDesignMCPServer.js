@@ -1,3 +1,5 @@
+import { exportEPUB } from '../handlers/epubHandler.js';
+import { runLayoutCommand } from '../handlers/layoutCommands.js';
 /**
  * Main InDesign MCP Server class
  */
@@ -48,9 +50,9 @@ export class InDesignMCPServer {
 
             try {
                 const result = await this.handleToolCall(name, args);
-                return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+                return { isError: result?.success === false, content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
             } catch (error) {
-                return { content: [{ type: 'text', text: `Error: ${error.message}` }] };
+                return { isError: true, content: [{ type: 'text', text: `Error: ${error.message}` }] };
             }
         });
     }
@@ -58,9 +60,27 @@ export class InDesignMCPServer {
     async handleToolCall(name, args) {
         // Document Management
         switch (name) {
+            case 'set_spread_properties':
+            case 'create_spread_guides':
+            case 'place_file_on_spread':
+            case 'place_xml_on_spread':
+            case 'select_spread':
+            case 'detach_master_items':
+            case 'remove_master_override':
+            case 'list_layers':
+            case 'set_active_layer':
+            case 'create_layer':
+            case 'list_spreads':
+            case 'get_spread_info':
+            case 'get_spread_content_summary':
+            case 'duplicate_spread':
+            case 'move_spread':
+            case 'delete_spread':
+                return await runLayoutCommand(name,args);
             case 'get_document_info': return await DocumentHandlers.getDocumentInfo();
             case 'create_document': return await DocumentHandlers.createDocument(args);
             case 'open_document': return await DocumentHandlers.openDocument(args);
+            case 'relink_file': return await DocumentHandlers.relinkFile(args);
             case 'save_document': return await DocumentHandlers.saveDocument(args);
             case 'close_document': return await DocumentHandlers.closeDocument(args);
 
@@ -138,7 +158,9 @@ export class InDesignMCPServer {
             // Text Management
             case 'create_text_frame': return await TextHandlers.createTextFrame(args);
             case 'edit_text_frame': return await TextHandlers.editTextFrame(args);
+            case 'link_text_frames': return await TextHandlers.linkTextFrames(args);
             case 'create_table': return await TextHandlers.createTable(args);
+            case 'get_table': return await TextHandlers.readTable(args);
             case 'populate_table': return await TextHandlers.populateTable(args);
             case 'find_replace_text': return await TextHandlers.findReplaceText(args);
 
@@ -163,6 +185,7 @@ export class InDesignMCPServer {
             case 'list_color_swatches': return await StyleHandlers.listColorSwatches();
 
             // Export Functions
+            case 'export_epub': return await exportEPUB(args);
             case 'export_pdf': return await ExportHandlers.exportPDF(args);
             case 'export_images': return await ExportHandlers.exportImages(args);
             case 'package_document': return await ExportHandlers.packageDocument(args);
@@ -181,6 +204,7 @@ export class InDesignMCPServer {
             // Book Management
             case 'create_book': return await BookHandlers.createBook(args);
             case 'open_book': return await BookHandlers.openBook(args);
+            case 'close_book': return await BookHandlers.closeBook(args);
             case 'list_books': return await BookHandlers.listBooks(args);
             case 'add_document_to_book': return await BookHandlers.addDocumentToBook(args);
             case 'synchronize_book': return await BookHandlers.synchronizeBook(args);
@@ -236,4 +260,4 @@ export class InDesignMCPServer {
         // Don't log to stdout as it interferes with MCP protocol
         // console.log('InDesign MCP Server started');
     }
-} 
+}

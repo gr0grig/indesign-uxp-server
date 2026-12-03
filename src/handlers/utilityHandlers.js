@@ -42,7 +42,7 @@ export class UtilityHandlers {
                 viewMode = app.activeWindow.displaySettings?.overprintPreview ?? null;
             } catch(e) {}
             let activePageName = null;
-            try { activePageName = doc.activePage ? doc.activePage.name : null; } catch(e) {}
+            try { activePageName = app.activeWindow.activePage?.name ?? null; } catch(e) {}
             const pageCount = doc.pages.length;
             let firstPage = null;
             if (pageCount > 0) {
@@ -85,8 +85,34 @@ export class UtilityHandlers {
      * Get session information
      */
     static async getSessionInfo() {
-        const sessionInfo = sessionManager.getSessionSummary();
-        return formatResponse(JSON.stringify(sessionInfo, null, 2), "Get Session Info");
+        // Return the cached session even when the desktop bridge is offline.
+        const script="(function(){if(!app.documents.length)return [];var d=app.activeDocument,p=app.scriptPreferences,unit=p.measurementUnit;try{p.measurementUnit=MeasurementUnits.MILLIMETERS;var pg=null;try{pg=app.activeWindow.activePage;}catch(_){}return [d.id,d.name,d.isCloudDocument?d.cloudPath:d.saved?d.fullName.fsName:'Unsaved',d.pages.length,d.documentPreferences.pageWidth,d.documentPreferences.pageHeight,pg?pg.id:null,pg?pg.name:null];}finally{p.measurementUnit=unit;}})()";
+        let liveDocument=null,livePage=null,connectionError=null;
+        try {
+            const row=await ScriptExecutor.executeViaUXP('return app.doScript('+JSON.stringify(script)+',require("indesign").ScriptLanguage.JAVASCRIPT)');
+            if (row.length) {
+                const [documentId,name,path,pages,width,height,pageId,pageName]=row;
+                liveDocument={documentId,name,path,pages,width,height};
+                livePage=pageId==null?null:{id:pageId,name:pageName};
+            }
+        } catch (error) {connectionError=error.message;}
+        const tracked=sessionManager.getActiveDocument();
+        if (tracked && !connectionError) {
+            if (!liveDocument) sessionManager.clearSession();
+            else {
+                if (tracked.documentId!==liveDocument.documentId) {
+                    sessionManager.setLastCreatedItem(null);
+                    sessionManager.setActivePage(null);
+                }
+                if (Object.keys(liveDocument).some(k=>tracked[k]!==liveDocument[k])) {
+                    sessionManager.setActiveDocument(liveDocument);
+                    sessionManager.setPageDimensions({width:liveDocument.width,height:liveDocument.height});
+                }
+            }
+        }
+        const sessionInfo={...sessionManager.getSessionSummary(),liveDocument,livePage,connected:connectionError===null};
+        if (connectionError) sessionInfo.connectionError=connectionError;
+        return formatResponse(JSON.stringify(sessionInfo,null,2),'Get Session Info');
     }
 
     /**

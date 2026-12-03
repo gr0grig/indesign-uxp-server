@@ -28,6 +28,11 @@ export const bookToolDefinitions = [
         }
     },
     {
+        name: 'close_book',
+        description:'Close an open book. ASK keeps a modified book open and requests a decision.',
+        inputSchema:{type:'object',properties:{bookPath:{type:'string'},saveOptions:{type:'string',enum:['ASK','SAVE','DISCARD'],default:'ASK'}},required:['bookPath']}
+    },
+    {
         name: 'list_books',
         description: 'List all open books in InDesign',
         inputSchema: { type: 'object', properties: {} }
@@ -101,7 +106,7 @@ export const bookToolDefinitions = [
     },
     {
         name: 'export_book',
-        description: 'Export an entire book to various formats',
+        description: 'Export all chapters to one PDF or EPUB, or to an HTML contents page with linked chapter files and assets.',
         inputSchema: {
             type: 'object',
             properties: {
@@ -140,12 +145,12 @@ export const bookToolDefinitions = [
     },
     {
         name: 'preflight_book',
-        description: 'Preflight a book and optionally save the report',
+        description: 'Preflight every chapter using the book profile settings and return findings by chapter',
         inputSchema: {
             type: 'object',
             properties: {
                 bookPath: { type: 'string', description: 'Path to the book file' },
-                outputPath: { type: 'string', description: 'Path for the preflight report (optional)' },
+                outputPath: { type: 'string', description: 'Optional .pdf or UTF-8 .txt report path' },
                 autoOpen: { type: 'boolean', description: 'Automatically open the report', default: false }
             },
             required: ['bookPath']
@@ -153,16 +158,16 @@ export const bookToolDefinitions = [
     },
     {
         name: 'print_book',
-        description: 'Print a book',
+        description: 'Print a book using the print dialog, a printer preset, or a PostScript output file',
         inputSchema: {
             type: 'object',
             properties: {
                 bookPath: { type: 'string', description: 'Path to the book file' },
-                printDialog: { type: 'boolean', description: 'Show print dialog', default: true },
+                outputPath: {type:'string', description:'Optional .ps file for unattended PostScript output'},
+                printDialog: {type:'boolean', description:'Show the print dialog by default when printing to a printer'},
                 printerPreset: {
                     type: 'string',
-                    enum: ['DEFAULT_VALUE', 'CUSTOM'],
-                    description: 'Printer preset to use',
+                    description: 'Named printer preset, DEFAULT_VALUE or CUSTOM for the book settings',
                     default: 'DEFAULT_VALUE'
                 }
             },
@@ -208,4 +213,4 @@ export const bookToolDefinitions = [
             required: ['bookPath']
         }
     }
-]; 
+];

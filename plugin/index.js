@@ -1,7 +1,7 @@
 const { app } = require("indesign");
 const { entrypoints } = require("uxp");
 
-const statusEl = document.getElementById("status");
+const { createPanelConnection } = require("./panelConnection.js");
 
 function serializeResult(value) {
   if (value === null || value === undefined) return null;
@@ -46,63 +46,32 @@ async function handleExecute(ws, msg) {
   }
 }
 
-function connectToBridge() {
-  const ws = new WebSocket("ws://127.0.0.1:3001");
+async function receiveMessage(ws, event) {
+  let msg;
+  try {
+    msg = JSON.parse(event.data);
+  } catch (e) {
+    console.error("[Plugin] Invalid JSON:", event.data);
+    return;
+  }
 
-  ws.onopen = () => {
-    statusEl.textContent = "Connected to bridge ✓";
-    console.log("[Plugin] Connected to bridge");
-  };
+  console.log("[Plugin] Received:", event.data.slice(0, 200));
 
-  ws.onmessage = (event) => {
-    let msg;
-    try {
-      msg = JSON.parse(event.data);
-    } catch (e) {
-      console.error("[Plugin] Invalid JSON:", event.data);
-      return;
-    }
-
-    console.log("[Plugin] Received:", event.data.slice(0, 200));
-
-    if (msg.type === 'ping') {
-      ws.send(JSON.stringify({ type: 'pong', id: msg.id }));
-    } else if (msg.type === 'execute') {
-      handleExecute(ws, msg);
-    }
-  };
-
-  ws.onerror = (err) => {
-    statusEl.textContent = "Bridge connection error";
-    console.error("[Plugin] WebSocket error:", err);
-  };
-
-  ws.onclose = () => {
-    statusEl.textContent = "Disconnected — retrying in 3s";
-    setTimeout(connectToBridge, 3000);
-  };
+  if (msg.type === 'ping') {
+    ws.send(JSON.stringify({ type: 'pong', id: msg.id }));
+  } else if (msg.type === 'execute') {
+    handleExecute(ws, msg);
+  }
 }
 
-entrypoints.setup({
-  panels: {
-    mainPanel: {
-      show() {
-        try {
-          const docCount = app.documents.length;
-          console.log("[Plugin] DOM OK — open docs:", docCount);
-        } catch (e) {
-          console.error("[Plugin] DOM access failed:", e);
-        }
-
-        try {
-          const result = new Function('return 1 + 1')();
-          console.log("[Plugin] new Function() OK:", result);
-        } catch (e) {
-          console.error("[Plugin] new Function() failed:", e);
-        }
-
-        connectToBridge();
-      }
-    }
+const panel = createPanelConnection(
+  () => new WebSocket("ws://127.0.0.1:3001"),
+  receiveMessage,
+  text => {
+    const status = document.getElementById("status");
+    if (status && status.textContent !== text) status.textContent = text;
   }
-});
+);
+
+document.addEventListener("DOMContentLoaded", panel.render);
+entrypoints.setup({ panels: { mainPanel: { show: panel.show } } });

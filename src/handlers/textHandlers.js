@@ -1,11 +1,48 @@
+import {createTable, populateTable, readTable} from './tableHandlers.js';
+import {searchDocument} from './searchDocument.js';
 /**
  * Text frame handlers
  */
 import { ScriptExecutor } from '../core/scriptExecutor.js';
-import { formatResponse, formatErrorResponse, escapeJsxString } from '../utils/stringUtils.js';
+import { formatResponse, formatErrorResponse } from '../utils/stringUtils.js';
 import { sessionManager } from '../core/sessionManager.js';
 import { colorResolverSnippet } from '../utils/colorUtils.js';
-import { mmToPt, withPointsUnitsSnippet } from '../utils/geometryUtils.js';
+import { mmToPt, withPointsUnitsSnippet, pageBoundsSnippet } from '../utils/geometryUtils.js';
+
+function textPropertiesSnippet({fontName, fontSize, alignment, textColor, paragraphStyle, characterStyle}) {
+    return `
+        const options = ${JSON.stringify({fontName, fontSize, alignment, paragraphStyle, characterStyle})};
+        const properties = {};
+        if (options.fontName !== undefined) {
+            const font = app.fonts.itemByName(options.fontName.replace(/\\\\t/g, '\\t'));
+            if (!font.isValid || String(font.status) !== 'INSTALLED') throw Error('Font not installed: ' + options.fontName);
+            properties.appliedFont = font;
+        }
+        if (options.fontSize !== undefined) {
+            if (!(options.fontSize >= 0.1 && options.fontSize <= 1296)) throw Error('Invalid font size');
+            properties.pointSize = options.fontSize;
+        }
+        if (options.alignment !== undefined) {
+            const {Justification} = require('indesign');
+            const value = {LEFT:Justification.LEFT_ALIGN, RIGHT:Justification.RIGHT_ALIGN,
+                CENTER:Justification.CENTER_ALIGN, JUSTIFY:Justification.FULLY_JUSTIFIED}[options.alignment];
+            if (value === undefined) throw Error('Unknown alignment');
+            properties.justification = value;
+        }
+        for (const [option, property, styles] of [
+            ['paragraphStyle','appliedParagraphStyle',doc.allParagraphStyles],
+            ['characterStyle','appliedCharacterStyle',doc.allCharacterStyles]
+        ]) {
+            if (!options[option]) continue;
+            const matches = styles.filter(style => style.name === options[option]);
+            if (matches.length !== 1) throw Error('Missing or ambiguous style: ' + options[option]);
+            properties[property] = matches[0];
+        }
+        ${colorResolverSnippet('color', textColor)}
+        if (${textColor !== undefined} && !color) throw Error('Text color was not found');
+        if (color) properties.fillColor = color;
+    `;
+}
 
 export class TextHandlers {
     /**
@@ -57,60 +94,23 @@ export class TextHandlers {
                 if (_pi < 0 || _pi >= doc.pages.length) return { success: false, error: 'Page index out of range' };
                 page = doc.pages.item(_pi);
             } else {
-                try { page = doc.activePage; if (!page || !page.isValid) page = doc.pages.item(0); }
+                try { page = app.activeWindow.activePage; if (!page || !page.isValid) page = doc.pages.item(0); }
                 catch(e) { page = doc.pages.item(0); }
             }
+            ${textPropertiesSnippet(paragraphStyle || characterStyle ? args :
+                {fontSize, fontName, textColor, alignment})}
             const frame = page.textFrames.add();
-            ${withPointsUnitsSnippet(`frame.geometricBounds = [${_yPt}, ${_xPt}, ${_y2Pt}, ${_x2Pt}];`)}
-            frame.contents = ${JSON.stringify(content)};
-
-            let styleMessage = '';
-            const paragraphStyleName = ${JSON.stringify(paragraphStyle)};
-            const characterStyleName = ${JSON.stringify(characterStyle)};
-
-            if (paragraphStyleName) {
-                try {
-                    const pStyle = doc.paragraphStyles.itemByName(paragraphStyleName);
-                    if (pStyle.isValid) {
-                        frame.paragraphs.item(0).appliedParagraphStyle = pStyle;
-                        styleMessage += 'Paragraph style applied. ';
-                    } else {
-                        styleMessage += 'Paragraph style not found. ';
-                    }
-                } catch(e) {
-                    styleMessage += 'Error applying paragraph style: ' + e.message + '. ';
-                }
+            try {
+                ${withPointsUnitsSnippet(`frame.geometricBounds = ${pageBoundsSnippet(_yPt, _xPt, _y2Pt, _x2Pt)};`)}
+                frame.contents = ${JSON.stringify(content.replace(/\r\n|\n/g, '\r'))};
+                const story = frame.parentStory;
+                const text = story.characters.length ? story.texts.item(0) : story.insertionPoints.item(0);
+                text.properties = properties;
+                return {success:true, message:'Text frame created.'};
+            } catch (error) {
+                frame.remove();
+                throw error;
             }
-
-            if (characterStyleName) {
-                try {
-                    const cStyle = doc.characterStyles.itemByName(characterStyleName);
-                    if (cStyle.isValid) {
-                        frame.texts.item(0).appliedCharacterStyle = cStyle;
-                        styleMessage += 'Character style applied. ';
-                    }
-                } catch(e) {}
-            }
-
-            if (!paragraphStyleName && !characterStyleName) {
-                try {
-                    frame.texts.item(0).pointSize = ${fontSize};
-                } catch(e) {}
-                try {
-                    frame.texts.item(0).appliedFont = app.fonts.itemByName(${JSON.stringify(fontName)});
-                } catch(e) {
-                    try { frame.texts.item(0).appliedFont = app.fonts.itemByName('Arial\\tRegular'); } catch(e2) {}
-                }
-                if (${JSON.stringify(textColor)} !== 'Black') {
-                    ${colorResolverSnippet('_textColor', textColor)}
-                    if (_textColor) frame.texts.item(0).fillColor = _textColor;
-                }
-                const alignMap = { CENTER: 'centerAlign', RIGHT: 'rightAlign', JUSTIFY: 'fullyJustified', LEFT: 'leftAlign' };
-                const alignKey = alignMap[${JSON.stringify(alignment)}] || 'leftAlign';
-                try { frame.texts.item(0).justification = alignKey; } catch(e) {}
-            }
-
-            return { success: true, message: 'Text frame created. ' + styleMessage };
         `;
 
         const result = await ScriptExecutor.executeViaUXP(code);
@@ -136,262 +136,68 @@ export class TextHandlers {
      * Edit an existing text frame
      */
     static async editTextFrame(args) {
-        const {
-            frameIndex,
-            content,
-            fontSize,
-            fontName,
-            textColor,
-            alignment
-        } = args;
-
-        const code = `
-            if (app.documents.length === 0) {
-                return { success: false, error: 'No document open' };
-            }
-            const doc = app.activeDocument;
-            const page = doc.pages.item(0);
-
-            if (${frameIndex} >= page.textFrames.length) {
-                return { success: false, error: 'Text frame index out of range' };
-            }
-
-            const textFrame = page.textFrames.item(${frameIndex});
-
-            const newContent = ${JSON.stringify(content || '')};
-            if (newContent !== '') {
-                textFrame.contents = newContent;
-            }
-
-            const newFontSize = ${fontSize || 0};
-            if (newFontSize) {
-                try { textFrame.texts.item(0).pointSize = newFontSize; } catch(e) {}
-            }
-
-            const newFontName = ${JSON.stringify(fontName || '')};
-            if (newFontName !== '') {
-                try { textFrame.texts.item(0).appliedFont = app.fonts.itemByName(newFontName); } catch(e) {}
-            }
-
-            ${textColor ? colorResolverSnippet('_textColor', textColor) : ''}
-            ${textColor ? 'if (_textColor) textFrame.texts.item(0).fillColor = _textColor;' : ''}
-
-            const newAlignment = ${JSON.stringify(alignment || '')};
-            if (newAlignment !== '') {
-                const alignMap = { CENTER: 'centerAlign', RIGHT: 'rightAlign', JUSTIFY: 'fullyJustified', LEFT: 'leftAlign' };
-                const alignKey = alignMap[newAlignment] || 'leftAlign';
-                try { textFrame.texts.item(0).justification = alignKey; } catch(e) {}
-            }
-
-            return { success: true };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success ?
-            formatResponse('Text frame updated successfully', "Edit Text Frame") :
-            formatErrorResponse(result?.error || 'Failed to edit text frame', "Edit Text Frame");
-    }
-
-    /**
-     * Create a table on the active page
-     */
-    static async createTable(args) {
-        const {
-            rows = 3,
-            columns = 3,
-            x,
-            y,
-            width,
-            height,
-            pageIndex = null,
-            headerRows = 1,
-            headerColumns = 0
-        } = args;
-
-        const hasAllCoords = x !== undefined && y !== undefined && width !== undefined && height !== undefined;
-        const positioning = hasAllCoords
-            ? { x, y, width, height }
-            : sessionManager.getCalculatedPositioning({ x, y, width, height });
-
-        const _xPt = mmToPt(positioning.x);
-        const _yPt = mmToPt(positioning.y);
-        const _x2Pt = mmToPt(positioning.x + positioning.width);
-        const _y2Pt = mmToPt(positioning.y + positioning.height);
-
-        const code = `
-            if (app.documents.length === 0) {
-                return { success: false, error: 'No document open' };
-            }
-            const doc = app.activeDocument;
-            const _pi = ${JSON.stringify(pageIndex)};
-            let page;
-            if (_pi !== null) {
-                if (_pi < 0 || _pi >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-                page = doc.pages.item(_pi);
-            } else {
-                try { page = doc.activePage; if (!page || !page.isValid) page = doc.pages.item(0); }
-                catch(e) { page = doc.pages.item(0); }
-            }
-
-            try {
-                const textFrame = page.textFrames.add();
-                ${withPointsUnitsSnippet(`textFrame.geometricBounds = [${_yPt}, ${_xPt}, ${_y2Pt}, ${_x2Pt}];`)}
-
-                const table = textFrame.insertionPoints.item(0).tables.add({
-                    bodyRowCount: ${rows},
-                    bodyColumnCount: ${columns}
-                });
-
-                table.headerRowCount = ${headerRows};
-                table.headerColumnCount = ${headerColumns};
-
-                return { success: true };
-            } catch(e) {
-                return { success: false, error: 'Error creating table: ' + e.message };
-            }
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-
-        if (result?.success) {
-            // Store the created item info in session
-            sessionManager.setLastCreatedItem({
-                type: 'table',
-                rows: rows,
-                columns: columns,
-                position: positioning,
-                headerRows: headerRows,
-                headerColumns: headerColumns
-            });
+        const {pageIndex = 0, frameIndex, content} = args;
+        if (![pageIndex, frameIndex].every(value => Number.isInteger(value) && value >= 0)) {
+            return formatErrorResponse('Use nonnegative integer page and frame indices.', 'Edit Text Frame');
         }
-
-        return result?.success ?
-            formatResponse('Table created successfully', "Create Table") :
-            formatErrorResponse(result?.error || 'Failed to create table', "Create Table");
-    }
-
-    /**
-     * Populate a table with data
-     */
-    static async populateTable(args) {
-        const {
-            tableIndex = 0,
-            data,
-            startRow = 0,
-            startColumn = 0
-        } = args;
-
-        if (!data || !Array.isArray(data)) {
-            return formatErrorResponse("Invalid data provided. Expected array of arrays.", "Populate Table");
-        }
-
         const code = `
-            if (app.documents.length === 0) {
-                return { success: false, error: 'No document open' };
-            }
+            if (!app.documents.length) throw Error('No document open');
             const doc = app.activeDocument;
-            const page = doc.pages.item(0);
-
-            try {
-                let table = null;
-                let tableCount = 0;
-
-                for (let i = 0; i < page.textFrames.length; i++) {
-                    const textFrame = page.textFrames.item(i);
-                    if (textFrame.tables.length > 0) {
-                        if (tableCount === ${tableIndex}) {
-                            table = textFrame.tables.item(0);
-                            break;
-                        }
-                        tableCount++;
-                    }
-                }
-
-                if (!table) {
-                    return { success: false, error: 'Table index ${tableIndex} not found' };
-                }
-
-                const cellData = ${JSON.stringify(data.map(row => row.map(cell => cell.toString())))};
-                const startRow = ${startRow};
-                const startColumn = ${startColumn};
-                let changed = 0;
-
-                for (let row = 0; row < cellData.length; row++) {
-                    for (let col = 0; col < cellData[row].length; col++) {
-                        const cellRow = startRow + row;
-                        const cellCol = startColumn + col;
-                        if (cellRow < table.rows.length && cellCol < table.columns.length) {
-                            table.cells.item(cellRow, cellCol).contents = cellData[row][col];
-                            changed++;
-                        }
-                    }
-                }
-
-                return { success: true, changed: changed };
-            } catch(e) {
-                return { success: false, error: 'Error populating table: ' + e.message };
+            const page = doc.pages.item(${pageIndex});
+            if (!page.isValid) throw Error('Page index out of range');
+            const frame = page.textFrames.item(${frameIndex});
+            if (!frame.isValid) throw Error('Text frame index out of range');
+            ${textPropertiesSnippet(args)}
+            const story = frame.parentStory;
+            const target = story.textContainers.length === 1 ? story : frame;
+            ${content === undefined ? '' : 'target.contents = ' + JSON.stringify(content.replace(/\r\n|\n/g, '\r')) + ';'}
+            if (Object.keys(properties).length) {
+                const text = target.characters.length ? target.texts.item(0) : target.insertionPoints.item(0);
+                text.properties = properties;
             }
+            return true;
         `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success ?
-            formatResponse(`Table populated successfully (${result.changed} cells updated)`, "Populate Table") :
-            formatErrorResponse(result?.error || 'Failed to populate table', "Populate Table");
+        await ScriptExecutor.executeViaUXP(code);
+        return formatResponse('Text frame updated successfully', 'Edit Text Frame');
     }
+
+    static async linkTextFrames({documentId, sourceFrameId, targetFrameId}) {
+        if (![documentId, sourceFrameId, targetFrameId].every(Number.isInteger) || sourceFrameId === targetFrameId) {
+            return formatErrorResponse('Provide a document ID and two different frame IDs.', 'Link Text Frames');
+        }
+        const code = `
+            const doc = app.documents.itemByID(${documentId});
+            if (!doc.isValid) throw Error('Document is no longer open');
+            let source, target;
+            for (const story of doc.stories.everyItem().getElements()) {
+                for (const frame of story.textContainers) {
+                    if (frame.id === ${sourceFrameId}) source = frame;
+                    if (frame.id === ${targetFrameId}) target = frame;
+                }
+                if (source && target) break;
+            }
+            if (!source || !target) throw Error('Frame not found in the selected document');
+            if (source.nextTextFrame?.id !== target.id) {
+                if (source.parentStory.id === target.parentStory.id) throw Error('This link would create a cycle');
+                if (source.nextTextFrame?.isValid || target.previousTextFrame?.isValid) throw Error('This link would replace an existing connection');
+                source.nextTextFrame = target;
+            }
+            const story = source.parentStory;
+            return {storyId:story.id, frameIds:Array.from(story.textContainers, f => f.id), overset:story.overflows};
+        `;
+        return formatResponse(await ScriptExecutor.executeViaUXP(code), 'Link Text Frames');
+    }
+
+    static createTable = createTable;
+    static populateTable = populateTable;
+    static readTable = readTable;
 
     /**
      * Find and replace text in the document
      */
     static async findReplaceText(args) {
-        const {
-            findText,
-            replaceText,
-            caseSensitive = false,
-            wholeWord = false
-        } = args;
-
-        const code = `
-            if (app.documents.length === 0) {
-                return { success: false, error: 'No document open' };
-            }
-            const doc = app.activeDocument;
-
-            try {
-                // Use changeText (literal) not changeGrep (regex) — grep engine treats
-                // parens, dots, brackets in item names as metacharacters and misfires.
-                app.findTextPreferences = null;
-                app.changeTextPreferences = null;
-
-                app.findTextPreferences.findWhat = ${JSON.stringify(findText)};
-                app.findTextPreferences.caseSensitive = ${caseSensitive};
-                app.findTextPreferences.wholeWord = ${wholeWord};
-
-                app.changeTextPreferences.changeTo = ${JSON.stringify(replaceText)};
-
-                try { app.findChangeTextOptions.includeMasterPages = true; } catch(e) {}
-                try { app.findChangeTextOptions.includeLockedLayersForFind = true; } catch(e) {}
-                try { app.findChangeTextOptions.includeLockedStoriesForFind = true; } catch(e) {}
-                try { app.findChangeTextOptions.includeHiddenLayers = true; } catch(e) {}
-
-                const changed = doc.changeText();
-                const count = changed ? changed.length : 0;
-
-                app.findTextPreferences = null;
-                app.changeTextPreferences = null;
-                try { app.findChangeTextOptions.includeMasterPages = false; } catch(e) {}
-                try { app.findChangeTextOptions.includeLockedLayersForFind = false; } catch(e) {}
-                try { app.findChangeTextOptions.includeLockedStoriesForFind = false; } catch(e) {}
-                try { app.findChangeTextOptions.includeHiddenLayers = false; } catch(e) {}
-
-                return { success: true, count: count };
-            } catch(e) {
-                return { success: false, error: 'Error during find and replace: ' + e.message };
-            }
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success ?
-            formatResponse(`Find and replace completed. Items changed: ${result.count}`, "Find Replace Text") :
-            formatErrorResponse(result?.error || 'Failed to find and replace', "Find Replace Text");
+        const {findText, replaceText, caseSensitive, wholeWord} = args;
+        const result = await searchDocument({searchText:findText, replaceText, caseSensitive, wholeWord});
+        return formatResponse(`Find and replace completed. Items changed: ${result.count}`, 'Find Replace Text');
     }
-} 
+}

@@ -1,513 +1,159 @@
+import {stat} from 'node:fs/promises';
+import {resolve} from 'node:path';
 /**
  * Graphics management handlers
  */
 import { ScriptExecutor } from '../core/scriptExecutor.js';
-import { formatResponse, formatErrorResponse, escapeJsxString } from '../utils/stringUtils.js';
+import { formatResponse, formatErrorResponse } from '../utils/stringUtils.js';
 import { sessionManager } from '../core/sessionManager.js';
-import { colorResolverSnippet } from '../utils/colorUtils.js';
-import { mmToPt, withPointsUnitsSnippet } from '../utils/geometryUtils.js';
+import {createGraphic} from './shapeAppearance.js';
 
 export class GraphicsHandlers {
-    /**
-     * Create a rectangle on the active page
-     */
-    static async createRectangle(args) {
-        const {
-            x,
-            y,
-            width,
-            height,
-            pageIndex = null,
-            fillColor,
-            strokeColor,
-            strokeWidth = 1,
-            cornerRadius = 0
-        } = args;
-
-        const hasAllCoords = x !== undefined && y !== undefined && width !== undefined && height !== undefined;
-        const positioning = hasAllCoords
-            ? { x, y, width, height }
-            : (() => {
-                const pos = sessionManager.getCalculatedPositioning({ x, y, width, height });
-                const validation = sessionManager.validatePositioning(pos.x, pos.y, pos.width, pos.height);
-                if (!validation.valid) {
-                    if (validation.suggested) Object.assign(pos, validation.suggested);
-                    else Object.assign(pos, sessionManager.getCalculatedPositioning({}));
-                }
-                return pos;
-            })();
-
-        const _xPt = mmToPt(positioning.x);
-        const _yPt = mmToPt(positioning.y);
-        const _x2Pt = mmToPt(positioning.x + positioning.width);
-        const _y2Pt = mmToPt(positioning.y + positioning.height);
-        const _cornerRadiusPt = mmToPt(Number(cornerRadius) || 0);
-
-        const code = `
-            if (app.documents.length === 0) {
-                return { success: false, error: 'No document open' };
-            }
-            const doc = app.activeDocument;
-            const _pi = ${JSON.stringify(pageIndex)};
-            let page;
-            if (_pi !== null) {
-                if (_pi < 0 || _pi >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-                page = doc.pages.item(_pi);
-            } else {
-                try { page = doc.activePage; if (!page || !page.isValid) page = doc.pages.item(0); }
-                catch(e) { page = doc.pages.item(0); }
-            }
-
-            try {
-                const rect = page.rectangles.add();
-                ${withPointsUnitsSnippet(`
-                rect.geometricBounds = [${_yPt}, ${_xPt}, ${_y2Pt}, ${_x2Pt}];
-                if (${_cornerRadiusPt} > 0) {
-                    const { CornerOptions } = require('indesign');
-                    rect.topLeftCornerOption = CornerOptions.roundedCorner;
-                    rect.topRightCornerOption = CornerOptions.roundedCorner;
-                    rect.bottomLeftCornerOption = CornerOptions.roundedCorner;
-                    rect.bottomRightCornerOption = CornerOptions.roundedCorner;
-                    rect.cornerRadius = ${_cornerRadiusPt};
-                }
-                `)}
-
-                ${colorResolverSnippet('_fillColor', fillColor)}
-                if (_fillColor) rect.fillColor = _fillColor;
-                ${colorResolverSnippet('_strokeColor', strokeColor)}
-                if (_strokeColor) {
-                    rect.strokeColor = _strokeColor;
-                    rect.strokeWeight = ${strokeWidth};
-                }
-
-                return { success: true };
-            } catch(e) {
-                return { success: false, error: 'Error creating rectangle: ' + e.message };
-            }
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-
-        if (result?.success) {
-            // Store the created item info in session
-            sessionManager.setLastCreatedItem({
-                type: 'rectangle',
-                position: positioning,
-                fillColor: fillColor,
-                strokeColor: strokeColor,
-                strokeWidth: strokeWidth,
-                cornerRadius: cornerRadius
-            });
-        }
-
-        return result?.success ?
-            formatResponse('Rectangle created successfully', "Create Rectangle") :
-            formatErrorResponse(result?.error || 'Failed to create rectangle', "Create Rectangle");
-    }
-
-    /**
-     * Create an ellipse on the active page
-     */
-    static async createEllipse(args) {
-        const {
-            x,
-            y,
-            width,
-            height,
-            pageIndex = null,
-            fillColor,
-            strokeColor,
-            strokeWidth = 1
-        } = args;
-
-        const hasAllCoords = x !== undefined && y !== undefined && width !== undefined && height !== undefined;
-        const positioning = hasAllCoords
-            ? { x, y, width, height }
-            : (() => {
-                const pos = sessionManager.getCalculatedPositioning({ x, y, width, height });
-                const validation = sessionManager.validatePositioning(pos.x, pos.y, pos.width, pos.height);
-                if (!validation.valid) {
-                    if (validation.suggested) Object.assign(pos, validation.suggested);
-                    else Object.assign(pos, sessionManager.getCalculatedPositioning({}));
-                }
-                return pos;
-            })();
-
-        const _xPt = mmToPt(positioning.x);
-        const _yPt = mmToPt(positioning.y);
-        const _x2Pt = mmToPt(positioning.x + positioning.width);
-        const _y2Pt = mmToPt(positioning.y + positioning.height);
-
-        const code = `
-            if (app.documents.length === 0) {
-                return { success: false, error: 'No document open' };
-            }
-            const doc = app.activeDocument;
-            const _pi = ${JSON.stringify(pageIndex)};
-            let page;
-            if (_pi !== null) {
-                if (_pi < 0 || _pi >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-                page = doc.pages.item(_pi);
-            } else {
-                try { page = doc.activePage; if (!page || !page.isValid) page = doc.pages.item(0); }
-                catch(e) { page = doc.pages.item(0); }
-            }
-
-            try {
-                const ellipse = page.ovals.add();
-                ${withPointsUnitsSnippet(`ellipse.geometricBounds = [${_yPt}, ${_xPt}, ${_y2Pt}, ${_x2Pt}];`)}
-
-                ${colorResolverSnippet('_fillColor', fillColor)}
-                if (_fillColor) ellipse.fillColor = _fillColor;
-                ${colorResolverSnippet('_strokeColor', strokeColor)}
-                if (_strokeColor) {
-                    ellipse.strokeColor = _strokeColor;
-                    ellipse.strokeWeight = ${strokeWidth};
-                }
-
-                return { success: true };
-            } catch(e) {
-                return { success: false, error: 'Error creating ellipse: ' + e.message };
-            }
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-
-        if (result?.success) {
-            // Store the created item info in session
-            sessionManager.setLastCreatedItem({
-                type: 'ellipse',
-                position: positioning,
-                fillColor: fillColor,
-                strokeColor: strokeColor,
-                strokeWidth: strokeWidth
-            });
-        }
-
-        return result?.success ?
-            formatResponse('Ellipse created successfully', "Create Ellipse") :
-            formatErrorResponse(result?.error || 'Failed to create ellipse', "Create Ellipse");
-    }
-
-    /**
-     * Create a polygon on the active page
-     */
-    static async createPolygon(args) {
-        const {
-            x,
-            y,
-            width,
-            height,
-            pageIndex = null,
-            sides = 6,
-            fillColor,
-            strokeColor,
-            strokeWidth = 1
-        } = args;
-
-        const hasAllCoords = x !== undefined && y !== undefined && width !== undefined && height !== undefined;
-        const positioning = hasAllCoords
-            ? { x, y, width, height }
-            : sessionManager.getCalculatedPositioning({ x, y, width, height });
-
-        const _xPt = mmToPt(positioning.x);
-        const _yPt = mmToPt(positioning.y);
-        const _x2Pt = mmToPt(positioning.x + positioning.width);
-        const _y2Pt = mmToPt(positioning.y + positioning.height);
-
-        const code = `
-            if (app.documents.length === 0) {
-                return { success: false, error: 'No document open' };
-            }
-            const doc = app.activeDocument;
-            const _pi = ${JSON.stringify(pageIndex)};
-            let page;
-            if (_pi !== null) {
-                if (_pi < 0 || _pi >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-                page = doc.pages.item(_pi);
-            } else {
-                try { page = doc.activePage; if (!page || !page.isValid) page = doc.pages.item(0); }
-                catch(e) { page = doc.pages.item(0); }
-            }
-
-            try {
-                const polygon = page.polygons.add();
-                ${withPointsUnitsSnippet(`polygon.geometricBounds = [${_yPt}, ${_xPt}, ${_y2Pt}, ${_x2Pt}];`)}
-                polygon.numberOfSides = ${sides};
-
-                ${colorResolverSnippet('_fillColor', fillColor)}
-                if (_fillColor) polygon.fillColor = _fillColor;
-                ${colorResolverSnippet('_strokeColor', strokeColor)}
-                if (_strokeColor) {
-                    polygon.strokeColor = _strokeColor;
-                    polygon.strokeWeight = ${strokeWidth};
-                }
-
-                return { success: true };
-            } catch(e) {
-                return { success: false, error: 'Error creating polygon: ' + e.message };
-            }
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-
-        if (result?.success) {
-            // Store the created item info in session
-            sessionManager.setLastCreatedItem({
-                type: 'polygon',
-                sides: sides,
-                position: positioning,
-                fillColor: fillColor,
-                strokeColor: strokeColor,
-                strokeWidth: strokeWidth
-            });
-        }
-
-        return result?.success ?
-            formatResponse('Polygon created successfully', "Create Polygon") :
-            formatErrorResponse(result?.error || 'Failed to create polygon', "Create Polygon");
-    }
+    static createRectangle(args) { return createGraphic('rectangle',args); }
+    static createEllipse(args) { return createGraphic('ellipse',args); }
+    static createPolygon(args) { return createGraphic('polygon',args); }
 
     /**
      * Place an image on the active page with enhanced options
      */
     static async placeImage(args) {
-        const {
-            filePath,
-            x,
-            y,
-            width,
-            height,
-            pageIndex = null,
-            applyObjectStyle = ''
-        } = args;
-
-        const hasAllCoords = x !== undefined && y !== undefined && width !== undefined && height !== undefined;
-        const positioning = hasAllCoords
-            ? { x, y, width, height }
-            : sessionManager.getCalculatedPositioning({ x, y, width, height });
-
-        const _xPt = mmToPt(positioning.x);
-        const _yPt = mmToPt(positioning.y);
-        const _x2Pt = mmToPt(positioning.x + positioning.width);
-        const _y2Pt = mmToPt(positioning.y + positioning.height);
-
+        const {filePath, x, y, width, height, pageIndex=null, applyObjectStyle='', linkImage=true,
+            scale=100, fitMode='PROPORTIONALLY'} = args;
+        const fits = {PROPORTIONALLY:'PROPORTIONALLY', FILL_FRAME:'FILL_PROPORTIONALLY',
+            FIT_CONTENT:'CONTENT_TO_FRAME', FIT_FRAME:'FRAME_TO_CONTENT'};
+        if (!Object.hasOwn(fits,fitMode) || !Number.isFinite(scale) || scale<1 || scale>1000) {
+            throw Error('Provide a supported fit mode and a scale between 1 and 1000 percent.');
+        }
+        if (pageIndex !== null && (!Number.isInteger(pageIndex) || pageIndex < 0)) throw Error('Invalid page index');
+        const path = resolve(filePath);
+        if (!(await stat(path)).isFile()) throw Error('Expected an image file');
+        const position = [x,y,width,height].every(Number.isFinite) ? {x,y,width,height} :
+            sessionManager.getCalculatedPositioning({x,y,width,height});
+        if (!(position.width>0 && position.height>0)) throw Error('Frame dimensions must be positive.');
         const code = `
-            if (app.documents.length === 0) {
-                return { success: false, error: 'No document open' };
-            }
+            if (!app.documents.length) throw Error('No document open');
+            const I = require('indesign');
             const doc = app.activeDocument;
-            const _pi = ${JSON.stringify(pageIndex)};
-            let page;
-            if (_pi !== null) {
-                if (_pi < 0 || _pi >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-                page = doc.pages.item(_pi);
-            } else {
-                try { page = doc.activePage; if (!page || !page.isValid) page = doc.pages.item(0); }
-                catch(e) { page = doc.pages.item(0); }
-            }
-            const rect = page.rectangles.add();
-            ${withPointsUnitsSnippet(`rect.geometricBounds = [${_yPt}, ${_xPt}, ${_y2Pt}, ${_x2Pt}];`)}
-
+            const page = ${pageIndex===null?'app.activeWindow.activePage':'doc.pages.item('+pageIndex+')'};
+            if (!page?.isValid) throw Error('Page index out of range');
+            const styleName = ${JSON.stringify(applyObjectStyle)};
+            const style = styleName ? doc.objectStyles.itemByName(styleName) : null;
+            if (style && !style.isValid) throw Error('Object style not found: '+styleName);
+            const prefs = app.scriptPreferences;
+            const unit = prefs.measurementUnit, interaction = prefs.userInteractionLevel;
+            let rect;
             try {
-                rect.place(${JSON.stringify(filePath)});
-
-                const objectStyleName = ${JSON.stringify(applyObjectStyle)};
-                if (objectStyleName) {
-                    try {
-                        const oStyle = doc.objectStyles.itemByName(objectStyleName);
-                        if (oStyle.isValid) rect.appliedObjectStyle = oStyle;
-                    } catch(e) {}
+                prefs.measurementUnit = I.MeasurementUnits.MILLIMETERS;
+                prefs.userInteractionLevel = I.UserInteractionLevels.NEVER_INTERACT;
+                const top = page.bounds[0]+${position.y}, left = page.bounds[1]+${position.x};
+                rect = page.rectangles.add();
+                if (style) rect.appliedObjectStyle = style;
+                rect.geometricBounds = [top,left,top+${position.height},left+${position.width}];
+                await rect.place(${JSON.stringify(path)},false);
+                const graphic = rect.allGraphics[0];
+                if (!graphic) throw Error('File did not produce a graphic');
+                const fit = I.FitOptions[${JSON.stringify(fits[fitMode])}];
+                if (${JSON.stringify(fitMode)} === 'FIT_FRAME') {
+                    graphic.horizontalScale = 100;
+                    graphic.verticalScale = 100;
+                } else await rect.fit(fit);
+                if (${scale} !== 100) {
+                    await graphic.resize(I.CoordinateSpaces.INNER_COORDINATES,I.AnchorPoint.CENTER_ANCHOR,
+                        I.ResizeMethods.MULTIPLYING_CURRENT_DIMENSIONS_BY,[${scale/100},${scale/100}]);
                 }
-
-                return { success: true, message: 'Image placed at ' + ${JSON.stringify(filePath)} };
-            } catch(e) {
-                rect.remove();
-                return { success: false, error: 'Failed to place image: ' + e.message };
+                if (${JSON.stringify(fitMode)} === 'FIT_FRAME') {
+                    await rect.fit(fit);
+                    const bounds = rect.geometricBounds;
+                    await rect.move(undefined,[left-bounds[1],top-bounds[0]]);
+                } else await rect.fit(I.FitOptions.CENTER_CONTENT);
+                const link = graphic.itemLink;
+                if (!${JSON.stringify(linkImage)} && link?.isValid && String(link.status)!=='LINK_EMBEDDED') await link.unlink();
+                const current = graphic.itemLink;
+                const status = current?.isValid ? String(current.status) : 'LINK_EMBEDDED';
+                return {documentId:doc.id, frameId:rect.id, graphicId:graphic.id, pageIndex:rect.parentPage?.documentOffset,
+                    linkId:current?.isValid ? current.id : null, linkStatus:status, frameBoundsMm:rect.geometricBounds,
+                    graphicBoundsMm:graphic.geometricBounds, horizontalScale:graphic.horizontalScale, verticalScale:graphic.verticalScale};
+            } catch (error) {
+                if (rect?.isValid) rect.remove();
+                throw error;
+            } finally {
+                prefs.userInteractionLevel = interaction;
+                prefs.measurementUnit = unit;
             }
         `;
-
         const result = await ScriptExecutor.executeViaUXP(code);
-
-        if (result?.success) {
-            sessionManager.setLastCreatedItem({
-                type: 'image',
-                filePath: filePath,
-                position: positioning,
-                objectStyle: applyObjectStyle
-            });
-        }
-
-        return result?.success ?
-            formatResponse(result.message, "Place Image") :
-            formatErrorResponse(result?.error || 'Failed to place image', "Place Image");
+        sessionManager.setLastCreatedItem({type:'image',filePath:path,position,objectStyle:applyObjectStyle});
+        return {...formatResponse('Image placed at '+filePath,'Place Image'),details:result};
     }
 
     /**
      * Create an object style
      */
-    static async createObjectStyle(args) {
-        const {
-            name,
-            fillColor,
-            strokeColor,
-            strokeWeight = 1,
-            cornerRadius = 0,
-            transparency = 100
-        } = args;
-
-        const _cornerRadiusPt = mmToPt(Number(cornerRadius) || 0);
-
-        const code = `
-            if (app.documents.length === 0) {
-                return { success: false, error: 'No document open' };
-            }
-            const doc = app.activeDocument;
-
-            try {
-                const objectStyle = doc.objectStyles.add({ name: ${JSON.stringify(name)} });
-
-                ${colorResolverSnippet('_fillColor', fillColor)}
-                if (_fillColor) objectStyle.fillColor = _fillColor;
-                ${colorResolverSnippet('_strokeColor', strokeColor)}
-                if (_strokeColor) {
-                    objectStyle.strokeColor = _strokeColor;
-                    objectStyle.strokeWeight = ${strokeWeight};
-                }
-                if (${_cornerRadiusPt} > 0) {
-                    ${withPointsUnitsSnippet(`
-                    const { CornerOptions } = require('indesign');
-                    objectStyle.topLeftCornerOption = CornerOptions.roundedCorner;
-                    objectStyle.topRightCornerOption = CornerOptions.roundedCorner;
-                    objectStyle.bottomLeftCornerOption = CornerOptions.roundedCorner;
-                    objectStyle.bottomRightCornerOption = CornerOptions.roundedCorner;
-                    objectStyle.cornerRadius = ${_cornerRadiusPt};
-                    `)}
-                }
-                if (${transparency} < 100) {
-                    try { objectStyle.transparencySettings.blendingSettings.opacity = ${transparency}; } catch(e) {}
-                }
-
-                return { success: true };
-            } catch(e) {
-                return { success: false, error: 'Error creating object style: ' + e.message };
-            }
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success ?
-            formatResponse(`Object style '${name}' created successfully`, "Create Object Style") :
-            formatErrorResponse(result?.error || 'Failed to create object style', "Create Object Style");
-    }
+    static createObjectStyle(args) { return createGraphic('objectStyle',args); }
 
     /**
      * List all object styles
      */
     static async listObjectStyles() {
-        const code = `
-            if (app.documents.length === 0) {
-                return { success: false, error: 'No document open' };
-            }
-            const doc = app.activeDocument;
-
-            const styles = [];
-            for (let i = 0; i < doc.objectStyles.length; i++) {
-                const style = doc.objectStyles.item(i);
-                if (style.isValid) {
-                    styles.push({
-                        name: style.name,
-                        fillColor: style.fillColor ? style.fillColor.name : 'None',
-                        strokeColor: style.strokeColor ? style.strokeColor.name : 'None',
-                        strokeWeight: style.strokeWeight,
-                        cornerRadius: style.cornerRadius
-                    });
-                }
-            }
-
-            return { success: true, styles: styles };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        if (result?.success) {
-            const lines = ['=== OBJECT STYLES ==='];
-            for (const s of (result.styles || [])) {
-                lines.push(`Name: ${s.name}`);
-                lines.push(`  Fill Color: ${s.fillColor}`);
-                lines.push(`  Stroke Color: ${s.strokeColor}`);
-                lines.push(`  Stroke Weight: ${s.strokeWeight}`);
-                lines.push(`  Corner Radius: ${s.cornerRadius}`);
-                lines.push('');
-            }
-            return formatResponse(lines.join('\n'), "List Object Styles");
-        }
-        return formatErrorResponse(result?.error || 'Failed to list object styles', "List Object Styles");
-    }
-
-    /**
-     * Apply object style to a page item
-     */
-    static async applyObjectStyle(args) {
-        const {
-            styleName,
-            itemType = 'rectangle',
-            itemIndex = 0
-        } = args;
-
-        const code = `
-            if (app.documents.length === 0) {
-                return { success: false, error: 'No document open' };
-            }
-            const doc = app.activeDocument;
-            const page = doc.pages.item(0);
-
+        const styles = await ScriptExecutor.executeViaUXP(`
+            if (!app.documents.length) throw Error('No document open');
+            const saved = app.scriptPreferences.measurementUnit;
             try {
-                const objectStyle = doc.objectStyles.itemByName(${JSON.stringify(styleName)});
-                if (!objectStyle.isValid) {
-                    return { success: false, error: "Object style '${styleName}' not found" };
-                }
-
-                let item;
-                const type = ${JSON.stringify(itemType)};
-                const idx = ${itemIndex};
-
-                if (type === 'rectangle') {
-                    if (idx >= page.rectangles.length) return { success: false, error: 'Rectangle index out of range' };
-                    item = page.rectangles.item(idx);
-                } else if (type === 'ellipse') {
-                    if (idx >= page.ovals.length) return { success: false, error: 'Ellipse index out of range' };
-                    item = page.ovals.item(idx);
-                } else if (type === 'polygon') {
-                    if (idx >= page.polygons.length) return { success: false, error: 'Polygon index out of range' };
-                    item = page.polygons.item(idx);
-                } else {
-                    return { success: false, error: 'Invalid item type. Use: rectangle, ellipse, or polygon' };
-                }
-
-                item.appliedObjectStyle = objectStyle;
-                return { success: true };
-            } catch(e) {
-                return { success: false, error: 'Error applying object style: ' + e.message };
-            }
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success ?
-            formatResponse(`Object style '${styleName}' applied successfully`, "Apply Object Style") :
-            formatErrorResponse(result?.error || 'Failed to apply object style', "Apply Object Style");
+                app.scriptPreferences.measurementUnit = require('indesign').MeasurementUnits.POINTS;
+                return app.activeDocument.allObjectStyles.map(style => {
+                    const corners = {};
+                    for (const corner of ['topLeft','topRight','bottomLeft','bottomRight']) {
+                        const radius = style[corner+'CornerRadius'];
+                        corners[corner] = {type:String(style[corner+'CornerOption']),
+                            radiusMm:typeof radius === 'number' ? radius * 25.4 / 72 : null};
+                    }
+                    return {id:style.id,name:style.name,fillColor:style.fillColor?.name ?? null,
+                        strokeColor:style.strokeColor?.name ?? null,strokeWeight:style.strokeWeight,
+                        opacity:style.transparencySettings.blendingSettings.opacity,corners};
+                });
+            } finally {app.scriptPreferences.measurementUnit = saved;}
+        `);
+        const lines = ['=== OBJECT STYLES ==='];
+        for (const style of styles) {
+            lines.push('Name: '+style.name,'  Fill Color: '+style.fillColor,'  Stroke Color: '+style.strokeColor,
+                '  Stroke Weight: '+style.strokeWeight,'  Corner Radii (mm): '+
+                Object.values(style.corners).map(c=>c.radiusMm).join(', '),'  Opacity: '+style.opacity,'');
+        }
+        return {...formatResponse(lines.join('\n'),'List Object Styles'),details:{styles}};
     }
 
-    /**
-     * Get image information
-     */
+    static async applyObjectStyle({styleName,itemType='rectangle',itemIndex=0,pageIndex=0,itemId}) {
+        const collections = {rectangle:'rectangles',ellipse:'ovals',polygon:'polygons',textFrame:'textFrames',group:'groups'};
+        if (!Object.hasOwn(collections,itemType) || ![pageIndex,itemIndex].every(v=>Number.isInteger(v) && v>=0)
+            || (itemId !== undefined && !Number.isInteger(itemId))) throw Error('Invalid page item selector');
+        const details = await ScriptExecutor.executeViaUXP(`
+            if (!app.documents.length) throw Error('No document open');
+            const doc = app.activeDocument;
+            const page = doc.pages.item(${pageIndex});
+            if (!page.isValid) throw Error('Page index out of range');
+            const name = ${JSON.stringify(styleName)};
+            const styles = doc.allObjectStyles.filter(style=>style.name===name);
+            if (styles.length !== 1) throw Error('Missing or ambiguous object style: '+name);
+            const item = ${itemId===undefined?'page.'+collections[itemType]+'.item('+itemIndex+')':'page.allPageItems.find(x=>x.id==='+itemId+')'};
+            if (!item?.isValid) throw Error('Page item not found');
+            await item.applyObjectStyle(styles[0],true);
+            return {id:item.id,styleId:item.appliedObjectStyle.id,styleName:item.appliedObjectStyle.name};
+        `);
+        return {...formatResponse("Object style '"+styleName+"' applied successfully",'Apply Object Style'),details};
+    }
+
     static async getImageInfo(args) {
-        const { itemIndex = 0 } = args;
+        const {itemIndex=0, pageIndex=0, graphicId} = args;
+        if (![itemIndex,pageIndex].every(v => Number.isInteger(v) && v >= 0) ||
+            (graphicId !== undefined && !Number.isInteger(graphicId))) throw Error('Invalid image selector');
 
         const code = `
             if (app.documents.length === 0) {
                 return { success: false, error: 'No document open' };
             }
             const doc = app.activeDocument;
-            const page = doc.pages.item(0);
+            const page = doc.pages.item(${pageIndex});
+            if (!page.isValid) throw Error('Page index out of range');
 
             try {
                 const allGraphics = page.allGraphics;
@@ -515,8 +161,8 @@ export class GraphicsHandlers {
                     return { success: false, error: 'No images found on page' };
                 }
 
-                const idx = ${itemIndex};
-                if (idx >= allGraphics.length) {
+                const idx = ${graphicId === undefined ? itemIndex : 'allGraphics.findIndex(g => g.id === '+graphicId+')'};
+                if (idx < 0 || idx >= allGraphics.length) {
                     return { success: false, error: 'Image index ' + idx + ' not found. Total images: ' + allGraphics.length };
                 }
 
@@ -565,4 +211,4 @@ export class GraphicsHandlers {
         }
         return formatErrorResponse(result?.error || 'Failed to get image info', "Get Image Info");
     }
-} 
+}

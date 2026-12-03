@@ -61,11 +61,11 @@ export const pageItemGroupToolDefinitions = [
                 },
                 x: {
                     type: 'number',
-                    description: 'New X coordinate'
+                    description: 'New X coordinate in millimeters from the page left edge'
                 },
                 y: {
                     type: 'number',
-                    description: 'New Y coordinate'
+                    description: 'New Y coordinate in millimeters from the page top edge'
                 }
             },
             required: ['pageIndex', 'itemIndex', 'x', 'y']
@@ -87,11 +87,11 @@ export const pageItemGroupToolDefinitions = [
                 },
                 width: {
                     type: 'number',
-                    description: 'New width'
+                    description: 'New geometric width in millimeters'
                 },
                 height: {
                     type: 'number',
-                    description: 'New height'
+                    description: 'New geometric height in millimeters'
                 },
                 anchorPoint: {
                     type: 'string',
@@ -127,7 +127,7 @@ export const pageItemGroupToolDefinitions = [
                 },
                 strokeWeight: {
                     type: 'number',
-                    description: 'Stroke weight'
+                    description: 'Stroke weight in points'
                 },
                 visible: {
                     type: 'boolean',
@@ -157,11 +157,11 @@ export const pageItemGroupToolDefinitions = [
                 },
                 x: {
                     type: 'number',
-                    description: 'X coordinate for the duplicate'
+                    description: 'X coordinate of the duplicate in millimeters from the page left edge'
                 },
                 y: {
                     type: 'number',
-                    description: 'Y coordinate for the duplicate'
+                    description: 'Y coordinate of the duplicate in millimeters from the page top edge'
                 }
             },
             required: ['pageIndex', 'itemIndex', 'x', 'y']
@@ -311,7 +311,7 @@ export const pageItemGroupToolDefinitions = [
                 },
                 itemIndex: {
                     type: 'integer',
-                    description: 'Index of the item within the group to remove'
+                    description: 'Index of a direct member in get_group_info.contents to release from the group'
                 }
             },
             required: ['pageIndex', 'groupIndex', 'itemIndex']

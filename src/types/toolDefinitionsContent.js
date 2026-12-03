@@ -3,6 +3,15 @@
  * Text, graphics, styling, and content management functionality
  */
 
+const tableSelection = {
+    documentId: {type:'integer', minimum:0, description:'Document ID. Defaults to the active document.'},
+    tableId: {type:'integer', minimum:0, description:'Persistent table ID from create_table or get_table. Takes precedence over page and table indices.'},
+    pageIndex: {type:'integer', minimum:0, description:'Page to search by index, default 0.'},
+    tableIndex: {type:'integer', minimum:0, description:'Table index within that page, default 0.'},
+    startRow: {type:'integer', minimum:0, description:'Starting row, zero-based.'},
+    startColumn: {type:'integer', minimum:0, description:'Starting column, zero-based.'}
+};
+
 export const contentToolDefinitions = [
     // =================== TEXT MANAGEMENT ===================
     {
@@ -34,6 +43,7 @@ export const contentToolDefinitions = [
             type: 'object',
             properties: {
                 frameIndex: { type: 'number', description: 'Index of the text frame to edit' },
+                pageIndex: { type: 'integer', minimum: 0, description: 'Page containing the frame (zero-based, defaults to page 0).' },
                 content: { type: 'string', description: 'New text content' },
                 fontSize: { type: 'number', description: 'Font size in points' },
                 fontName: { type: 'string', description: 'Font name' },
@@ -42,6 +52,19 @@ export const contentToolDefinitions = [
             },
             required: ['frameIndex'],
         },
+    },
+    {
+        name: 'link_text_frames',
+        description: 'Continue a story from its last frame into the first frame of another story. Use frame IDs from get_document_stories.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                documentId: {type:'integer',description:'Document ID from get_document_info'},
+                sourceFrameId: {type:'integer',description:'Frame with the outgoing text'},
+                targetFrameId: {type:'integer',description:'Frame that will receive the text'}
+            },
+            required: ['documentId','sourceFrameId','targetFrameId']
+        }
     },
     {
         name: 'find_replace_text',
@@ -63,15 +86,15 @@ export const contentToolDefinitions = [
         inputSchema: {
             type: 'object',
             properties: {
-                rows: { type: 'number', description: 'Number of rows', default: 3 },
+                rows: { type: 'number', description: 'Total number of rows including header rows', default: 3 },
                 columns: { type: 'number', description: 'Number of columns', default: 3 },
                 x: { type: 'number', description: 'X position in mm' },
                 y: { type: 'number', description: 'Y position in mm' },
                 width: { type: 'number', description: 'Table width in mm' },
                 height: { type: 'number', description: 'Table height in mm' },
                 pageIndex: { type: 'number', description: 'Page index (0-based). Omit to use the active page in InDesign.' },
-                headerRows: { type: 'number', description: 'Number of header rows', default: 1 },
-                headerColumns: { type: 'number', description: 'Number of header columns', default: 0 },
+                headerRows: { type: 'number', description: 'Repeating header rows. At least one body row is required. Defaults to 1, or 0 for a single-row table.' },
+                headerColumns: { type: 'number', description: 'Leading columns to mark with the MCP Row Heading cell style', default: 0 },
             },
             required: ['rows', 'columns'],
         },
@@ -82,13 +105,24 @@ export const contentToolDefinitions = [
         inputSchema: {
             type: 'object',
             properties: {
-                tableIndex: { type: 'number', description: 'Table index', default: 0 },
-                data: { type: 'array', description: 'Array of arrays containing table data' },
-                startRow: { type: 'number', description: 'Starting row index', default: 0 },
-                startColumn: { type: 'number', description: 'Starting column index', default: 0 },
+                ...tableSelection,
+                data: {type:'array', items:{type:'array'}, description:'Rows of values. Null clears a cell. Values outside the table are counted as skipped.'},
             },
             required: ['data'],
         },
+    },
+
+    {
+        name: 'get_table',
+        description: 'Read table dimensions, repeating header rows and a window of cell values.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                ...tableSelection,
+                rowCount: {type:'integer', minimum:0, default:20},
+                columnCount: {type:'integer', minimum:0, default:20}
+            }
+        }
     },
 
     // =================== GRAPHICS MANAGEMENT ===================
@@ -105,7 +139,8 @@ export const contentToolDefinitions = [
                 height: { type: 'number', description: 'Height in mm' },
                 pageIndex: { type: 'number', description: 'Page index (0-based). Omit to use the active page in InDesign.' },
                 linkImage: { type: 'boolean', description: 'Link the image', default: true },
-                scale: { type: 'number', description: 'Scale percentage (1-1000)', default: 100 },
+                scale: { type: 'number', minimum:1, maximum:1000, description: 'Scale the fitted graphic about its center, in percent. FIT_FRAME scales the original graphic and resizes its frame.', default: 100 },
+                applyObjectStyle: {type:'string', description:'Optional object style for the image frame'},
                 fitMode: {
                     type: 'string',
                     description: 'Image fitting mode',
@@ -129,7 +164,7 @@ export const contentToolDefinitions = [
                 category: {
                     type: 'string',
                     description: 'Category of tools to list (optional)',
-                    enum: ['document', 'page', 'text', 'graphics', 'styles', 'layout', 'export', 'all'],
+                    enum: ['document', 'page', 'text', 'graphics', 'styles', 'layout', 'export', 'book', 'utility', 'all'],
                     default: 'all'
                 },
                 format: {
@@ -189,7 +224,7 @@ export const contentToolDefinitions = [
                 width: { type: 'number', description: 'Width in mm' },
                 height: { type: 'number', description: 'Height in mm' },
                 pageIndex: { type: 'number', description: 'Page index (0-based). Omit to use the active page in InDesign.' },
-                sides: { type: 'number', description: 'Number of sides', default: 6 },
+                sides: { type: 'integer', minimum:3, maximum:100, description: 'Number of sides', default: 6 },
                 fillColor: { type: 'string', description: 'Fill color (RGB hex or swatch name)' },
                 strokeColor: { type: 'string', description: 'Stroke color' },
                 strokeWidth: { type: 'number', description: 'Stroke width in points', default: 1 },
@@ -225,7 +260,9 @@ export const contentToolDefinitions = [
             type: 'object',
             properties: {
                 styleName: { type: 'string', description: 'Object style name' },
-                itemType: { type: 'string', enum: ['rectangle', 'ellipse', 'polygon'], default: 'rectangle' },
+                itemType: { type: 'string', enum: ['rectangle', 'ellipse', 'polygon','textFrame','group'], default: 'rectangle' },
+                pageIndex: {type:'integer', minimum:0, description:'Zero-based page index, defaults to page 0'},
+                itemId: {type:'integer', description:'Page item ID. Takes precedence over type and index.'},
                 itemIndex: { type: 'number', description: 'Item index', default: 0 },
             },
             required: ['styleName'],
@@ -238,6 +275,8 @@ export const contentToolDefinitions = [
             type: 'object',
             properties: {
                 itemIndex: { type: 'number', description: 'Image index', default: 0 },
+                pageIndex: {type:'integer', minimum:0, description:'Zero-based page index, defaults to page 0'},
+                graphicId: {type:'integer', description:'Graphic ID returned by place_image, takes precedence over itemIndex on the chosen page'},
             },
         },
     },
@@ -253,7 +292,13 @@ export const contentToolDefinitions = [
                 fontFamily: { type: 'string', description: 'Font family (use format: FontName\\tStyle)', default: 'Arial\\tRegular' },
                 fontSize: { type: 'number', description: 'Font size in points', default: 12 },
                 textColor: { type: 'string', description: 'Text color', default: 'Black' },
-                alignment: { type: 'string', enum: ['LEFT_ALIGN', 'CENTER_ALIGN', 'RIGHT_ALIGN', 'JUSTIFY'], default: 'LEFT_ALIGN' },
+                alignment: { type: 'string', enum: ['LEFT_ALIGN', 'CENTER_ALIGN', 'RIGHT_ALIGN', 'JUSTIFY','LEFT_JUSTIFIED','CENTER_JUSTIFIED','RIGHT_JUSTIFIED','FULLY_JUSTIFIED'], default: 'LEFT_ALIGN' },
+                hyphenation: {type:'boolean', description:'Enable automatic hyphenation'},
+                alignToBaseline: {type:'boolean', description:'Align text to the baseline grid'},
+                firstLineIndent: {type:'number', description:'First line indent in points'},
+                keepWithNext: {type:'integer', minimum:0, description:'Number of lines to keep with the next paragraph'},
+                keepFirstLines: {type:'integer', minimum:1, description:'Minimum lines kept at the beginning of a split paragraph'},
+                keepLastLines: {type:'integer', minimum:1, description:'Minimum lines kept at the end of a split paragraph'},
                 leading: { type: 'number', description: 'Line spacing in points' },
                 spaceBefore: { type: 'number', description: 'Space before paragraph in points' },
                 spaceAfter: { type: 'number', description: 'Space after paragraph in points' },
@@ -285,10 +330,26 @@ export const contentToolDefinitions = [
             type: 'object',
             properties: {
                 styleName: { type: 'string', description: 'Paragraph style name' },
+                styleId: {type:'integer', description:'Style ID from list_styles; disambiguates names in different groups'},
+                pageIndex: {type:'integer',minimum:0,default:0},
+                paragraphIndex: {type:'integer',minimum:0,description:'Apply to a single paragraph. Omit to apply throughout the frame.'},
                 frameIndex: { type: 'number', description: 'Text frame index' },
             },
-            required: ['styleName', 'frameIndex'],
+            anyOf: [{required:['styleName']},{required:['styleId']}],
         },
+    },
+    {
+        name:'apply_character_style',
+        description:'Apply a character style to an inclusive character range in a text frame.',
+        inputSchema:{
+            type:'object',
+            properties:{
+                styleName:{type:'string'},styleId:{type:'integer'},
+                pageIndex:{type:'integer',minimum:0,default:0},frameIndex:{type:'integer',minimum:0,default:0},
+                startIndex:{type:'integer',minimum:0,default:0},endIndex:{type:'integer',minimum:-1,default:-1,description:'-1 means through the last character'}
+            },
+            anyOf:[{required:['styleName']},{required:['styleId']}]
+        }
     },
     {
         name: 'list_styles',
@@ -310,11 +371,14 @@ export const contentToolDefinitions = [
             properties: {
                 name: { type: 'string', description: 'Swatch name' },
                 colorType: { type: 'string', enum: ['PROCESS', 'SPOT'], default: 'PROCESS' },
+                colorSpace: {type:'string',enum:['CMYK','RGB'],default:'CMYK'},
+                colorValue: {type:'array',items:{type:'number'},description:'Exact CMYK percentages or RGB channels in the chosen space; alternatively supply red, green and blue.'},
                 red: { type: 'number', description: 'Red value (0-255)' },
                 green: { type: 'number', description: 'Green value (0-255)' },
                 blue: { type: 'number', description: 'Blue value (0-255)' },
             },
-            required: ['name', 'red', 'green', 'blue'],
+            required: ['name'],
+            anyOf: [{required:['colorValue']},{required:['red','green','blue']}],
         },
     },
     {
@@ -329,10 +393,14 @@ export const contentToolDefinitions = [
             type: 'object',
             properties: {
                 objectIndex: { type: 'number', description: 'Object index' },
+                pageIndex: {type:'integer',minimum:0,description:'Page index, defaults to page 0'},
+                itemId: {type:'integer',description:'Page item ID, takes precedence over objectIndex'},
+                targetType: {type:'string',enum:['text','rectangle','polygon','ellipse'],description:'Alternatively select by type and frameIndex. Text applies the swatch to the characters.'},
+                frameIndex: {type:'integer',minimum:0,default:0},
                 colorName: { type: 'string', description: 'Color swatch name' },
                 colorType: { type: 'string', enum: ['FILL', 'STROKE'], default: 'FILL' },
             },
-            required: ['objectIndex', 'colorName'],
+            required: ['colorName'],
         },
     },
-]; 
+];

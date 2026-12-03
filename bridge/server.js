@@ -19,7 +19,7 @@ app.use(express.json());
 
 // Auth middleware — only applied when BRIDGE_TOKEN is configured
 if (BRIDGE_TOKEN) {
-  app.use('/execute', (req, res, next) => {
+  app.use(['/execute','/plugin-result'], (req, res, next) => {
     const auth = req.headers['authorization'];
     if (!auth || auth !== `Bearer ${BRIDGE_TOKEN}`) {
       return res.status(401).json({ error: 'Unauthorized: missing or invalid BRIDGE_TOKEN' });
@@ -33,6 +33,15 @@ const pending = new Map(); // id -> { resolve, reject, timer }
 
 // Serial execution queue — one UXP execution in flight at a time to prevent
 // concurrent DOM mutations from corrupting InDesign document state (H2).
+app.post('/plugin-result', (req,res) => {
+  const {id,type,result,error}=req.body;
+  const item=pending.get(id);
+  if (!item) return res.sendStatus(404);
+  pending.delete(id);
+  clearTimeout(item.timer);
+  res.sendStatus(200);
+  if (type === 'error') item.reject(new Error(error)); else item.resolve(result);
+});
 const requestQueue = [];
 let processingQueue = false;
 

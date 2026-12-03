@@ -9,7 +9,7 @@
  * pattern documentHandlers.js already uses for page/margin setup.
  */
 
-export const MM_TO_PT = 2.8346;
+export const MM_TO_PT = 72 / 25.4;
 
 export function mmToPt(mm) {
     return Math.round(mm * MM_TO_PT * 100) / 100;
@@ -23,16 +23,18 @@ export function mmToPt(mm) {
  */
 export function withPointsUnitsSnippet(bodyCode) {
     return `
-                const __savedH = doc.viewPreferences.horizontalMeasurementUnits;
-                const __savedV = doc.viewPreferences.verticalMeasurementUnits;
-                const { MeasurementUnits: __MeasurementUnits } = require('indesign');
-                doc.viewPreferences.horizontalMeasurementUnits = __MeasurementUnits.points;
-                doc.viewPreferences.verticalMeasurementUnits   = __MeasurementUnits.points;
+                const savedUnit = app.scriptPreferences.measurementUnit;
                 try {
+                    app.scriptPreferences.measurementUnit = require('indesign').MeasurementUnits.POINTS;
                     ${bodyCode}
                 } finally {
-                    doc.viewPreferences.horizontalMeasurementUnits = __savedH;
-                    doc.viewPreferences.verticalMeasurementUnits   = __savedV;
+                    app.scriptPreferences.measurementUnit = savedUnit;
                 }
     `;
+}
+
+// Both page.bounds and item.geometricBounds use the current ruler origin.
+export function pageBoundsSnippet(top, left, bottom, right) {
+    return `[page.bounds[0] + ${top}, page.bounds[1] + ${left},
+             page.bounds[0] + ${bottom}, page.bounds[1] + ${right}]`;
 }

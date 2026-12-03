@@ -43,6 +43,7 @@ export const masterSpreadToolDefinitions = [
             type: 'object',
             properties: {
                 name: { type: 'string', description: 'Master spread name to duplicate' },
+                referenceMaster: {type:'string', description:'Reference parent name for BEFORE or AFTER; defaults to the parent being copied'},
                 newName: { type: 'string', description: 'Name for the duplicated master spread' },
                 position: { type: 'string', enum: ['AT_END', 'AT_BEGINNING', 'BEFORE', 'AFTER'], default: 'AT_END' },
             },
@@ -55,8 +56,8 @@ export const masterSpreadToolDefinitions = [
         inputSchema: {
             type: 'object',
             properties: {
-                masterName: { type: 'string', description: 'Master spread name to apply' },
-                pageRange: { type: 'string', description: 'Page range (e.g., "1-5", "all")', default: 'all' },
+                masterName: { type: 'string', description: 'Full parent name or [None] to remove a parent' },
+                pageRange: { type: 'string', description: 'One-based document page positions, e.g. "1-5", "1,3-4" or "all"', default: 'all' },
             },
             required: ['masterName'],
         },
@@ -67,6 +68,7 @@ export const masterSpreadToolDefinitions = [
         inputSchema: {
             type: 'object',
             properties: {
+                pageIndex: {type:'integer', minimum:0, default:0, description:'Page within the parent spread (zero-based)'},
                 masterName: { type: 'string', description: 'Master spread name' },
                 content: { type: 'string', description: 'Text content for the frame' },
                 x: { type: 'number', description: 'X position in mm', default: 10 },
@@ -74,10 +76,11 @@ export const masterSpreadToolDefinitions = [
                 width: { type: 'number', description: 'Width in mm', default: 100 },
                 height: { type: 'number', description: 'Height in mm', default: 50 },
                 fontSize: { type: 'number', description: 'Font size in points', default: 12 },
-                fontFamily: { type: 'string', description: 'Font family name', default: 'Helvetica Neue' },
+                fontFamily: { type: 'string', description: 'Font family name', default: 'Arial' },
+                fontStyle: {type:'string', default:'Regular', description:'Installed font style'},
                 textColor: { type: 'string', description: 'Text color (RGB hex or name)', default: 'Black' },
                 alignment: { type: 'string', enum: ['LEFT_ALIGN', 'CENTER_ALIGN', 'RIGHT_ALIGN', 'JUSTIFY'], default: 'LEFT_ALIGN' },
-                isPrimaryTextFrame: { type: 'boolean', description: 'Set as primary text frame', default: false },
+                isPrimaryTextFrame: { type: 'boolean', description: 'Designate an empty frame as the primary text frame', default: false },
             },
             required: ['masterName', 'content'],
         },
@@ -88,6 +91,7 @@ export const masterSpreadToolDefinitions = [
         inputSchema: {
             type: 'object',
             properties: {
+                pageIndex: {type:'integer', minimum:0, default:0, description:'Page within the parent spread (zero-based)'},
                 masterName: { type: 'string', description: 'Master spread name' },
                 x: { type: 'number', description: 'X position in mm' },
                 y: { type: 'number', description: 'Y position in mm' },

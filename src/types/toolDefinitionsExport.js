@@ -13,6 +13,8 @@ export const exportToolDefinitions = [
             properties: {
                 filePath: { type: 'string', description: 'Output PDF file path' },
                 quality: { type: 'string', enum: ['PRESS', 'PRINT', 'SCREEN', 'DIGITAL'], default: 'PRINT' },
+                presetName: {type:'string',description:'Exact installed PDF export preset, such as [PDF/X-4:2008]. Takes precedence over quality.'},
+                spreads: {type:'boolean',default:false,description:'Export facing pages as reader spreads.'},
                 includeMarks: { type: 'boolean', description: 'Include printer marks', default: false },
                 includeBleed: { type: 'boolean', description: 'Include bleed', default: false },
                 pages: { type: 'string', description: 'Page range (e.g., "1-5", "all")', default: 'all' },
@@ -58,8 +60,12 @@ export const exportToolDefinitions = [
                 includeFonts: { type: 'boolean', description: 'Include fonts', default: true },
                 includeLinks: { type: 'boolean', description: 'Include linked files', default: true },
                 includeProfiles: { type: 'boolean', description: 'Include color profiles', default: true },
+                includeHiddenLayers: {type:'boolean', description:'Collect fonts and links from hidden layers', default:false},
+                includeReport: {type:'boolean', description:'Include the native package report',default:true},
+                includeIdml: {type:'boolean', description:'Include an editable interchange copy in IDML format',default:false},
+                ignorePreflightErrors: {type:'boolean', description:'Allow packaging despite preflight findings',default:true},
             },
             required: ['outputPath'],
         },
     },
-]; 
+];

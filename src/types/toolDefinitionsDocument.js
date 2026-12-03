@@ -44,14 +44,26 @@ export const documentToolDefinitions = [
         },
     },
     {
+        name: 'relink_file',
+        description: 'Point one existing document link to a replacement file and update it.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                documentId: {type:'integer', description:'ID of the open document'},
+                linkId: {type:'integer', description:'ID from open_document linkIssues or validate_document findings'},
+                filePath: {type:'string', description:'Full path to the replacement file'}
+            },
+            required: ['documentId', 'linkId', 'filePath']
+        }
+    },
+    {
         name: 'save_document',
         description: 'Save the active document',
         inputSchema: {
             type: 'object',
             properties: {
-                filePath: { type: 'string', description: 'Path where to save the document' },
+                filePath: { type: 'string', description: 'Destination for first save or Save As. Omit to save in place.' },
             },
-            required: ['filePath'],
         },
     },
     {
@@ -63,7 +75,7 @@ export const documentToolDefinitions = [
                 saveOptions: {
                     type: 'string',
                     enum: ['ASK', 'SAVE', 'DISCARD'],
-                    description: 'What to do with unsaved changes. ASK (default) opens InDesign save dialog. SAVE saves first. DISCARD throws away changes.',
+                    description: 'What to do with unsaved changes. ASK (default) keeps a modified document open and requests a decision in the MCP response. SAVE saves first. DISCARD throws away changes.',
                     default: 'ASK',
                 },
             },
@@ -100,10 +112,11 @@ export const documentToolDefinitions = [
         inputSchema: {
             type: 'object',
             properties: {
-                dataSource: { type: 'string', description: 'Path to data source file (CSV, XML, etc.)' },
-                targetPage: { type: 'number', description: 'Target page index', default: 0 },
-                createNewPages: { type: 'boolean', description: 'Create new pages for each record', default: false },
-                removeUnusedPages: { type: 'boolean', description: 'Remove unused pages after merge', default: false },
+                mode: { type: 'string', enum: ['auto','pages','native'], default: 'auto', description: 'Auto uses native Data Merge for placed data fields and fills literal <<field>> pages in place otherwise. Native creates a separate document using the template layout.' },
+                dataSource: { type: 'string', description: 'Path to CSV, tab-delimited text or XML with one flat element per record' },
+                targetPage: { type: 'integer', minimum: 0, description: 'Zero-based first template page containing <<field>> markers', default: 0 },
+                createNewPages: { type: 'boolean', description: 'Duplicate the first template page for records that exceed available template pages', default: false },
+                removeUnusedPages: { type: 'boolean', description: 'Remove surplus template pages after the last record', default: false },
             },
             required: ['dataSource'],
         },
@@ -150,7 +163,7 @@ export const documentToolDefinitions = [
         inputSchema: {
             type: 'object',
             properties: {
-                preferenceType: { type: 'string', enum: ['GENERAL', 'GRID', 'GUIDES', 'HYPHENATION', 'STORY', 'TEXT', 'VIEW'], description: 'Type of preferences to get', default: 'GENERAL' },
+                preferenceType: { type: 'string', enum: ['GENERAL', 'GRID', 'GUIDES', 'HYPHENATION', 'STORY', 'TEXT', 'VIEW', 'MARGINS'], description: 'Type of preferences to get', default: 'GENERAL' },
             },
         },
     },
@@ -160,8 +173,8 @@ export const documentToolDefinitions = [
         inputSchema: {
             type: 'object',
             properties: {
-                preferenceType: { type: 'string', enum: ['GENERAL', 'GRID', 'GUIDES', 'HYPHENATION', 'STORY', 'TEXT', 'VIEW'], description: 'Type of preferences to set' },
-                preferences: { type: 'object', description: 'Preference values to set' },
+                preferenceType: { type: 'string', enum: ['GENERAL', 'GRID', 'GUIDES', 'HYPHENATION', 'STORY', 'TEXT', 'VIEW', 'MARGINS'], description: 'Type of preferences to set' },
+                preferences: { type: 'object', description: 'Use keys from get_document_preferences for the group. Numeric lengths are millimeters. Explicit unit strings such as 12 pt are accepted. STORY, HYPHENATION and MARGINS edit document defaults.' },
             },
             required: ['preferenceType', 'preferences'],
         },
@@ -213,9 +226,9 @@ export const documentToolDefinitions = [
         inputSchema: {
             type: 'object',
             properties: {
-                deleteEmptyLayers: { type: 'boolean', description: 'Delete empty layers', default: false },
-                mergeSimilarLayers: { type: 'boolean', description: 'Merge layers with similar names', default: false },
-                sortLayers: { type: 'boolean', description: 'Sort layers alphabetically', default: false },
+                deleteEmptyLayers: { type: 'boolean', description: 'Delete layers with no objects or guides, retaining at least one layer', default: false },
+                mergeSimilarLayers: { type: 'boolean', description: 'Merge names differing by case, whitespace or an English/Russian copy suffix into the original layer, adopting its settings', default: false },
+                sortLayers: { type: 'boolean', description: 'Sort layers alphabetically from top to bottom with numeric ordering', default: false },
             },
         },
     },
@@ -238,12 +251,16 @@ export const documentToolDefinitions = [
         inputSchema: {
             type: 'object',
             properties: {
-                sourceText: { type: 'string', description: 'Text to link' },
-                destination: { type: 'string', description: 'URL or destination' },
+                sourceText: { type: 'string', description: 'Exact source text to link' },
+                sourceStoryId: { type: 'integer', description: 'Restrict source lookup to this story ID' },
+                sourceOccurrence: { type: 'integer', minimum: 0, description: 'Zero-based match when source text repeats' },
+                destinationStoryId: { type: 'integer', description: 'Story ID for a new text anchor' },
+                destinationOccurrence: { type: 'integer', minimum: 0, description: 'Zero-based match for a new text anchor' },
+                destination: { type: 'string', description: 'URL, page label, existing text anchor name or exact target text' },
                 linkType: { type: 'string', enum: ['URL', 'PAGE', 'TEXT'], description: 'Type of hyperlink', default: 'URL' },
-                pageIndex: { type: 'number', description: 'Target page index (for page links)' },
+                pageIndex: { type: 'integer', minimum: 0, description: 'Zero-based target page index for PAGE links. May replace destination' },
             },
-            required: ['sourceText', 'destination'],
+            required: ['sourceText'],
         },
     },
 
@@ -259,9 +276,10 @@ export const documentToolDefinitions = [
         inputSchema: {
             type: 'object',
             properties: {
-                startPage: { type: 'number', description: 'Page to start section on' },
+                startPage: { type: 'integer', minimum: 0, description: 'Zero-based physical page. An existing section at this page is updated.' },
+                includeSectionPrefix: { type: 'boolean', description: 'Include the section prefix in page labels' },
                 sectionPrefix: { type: 'string', description: 'Section prefix' },
-                startNumber: { type: 'number', description: 'Starting page number', default: 1 },
+                startNumber: { type: 'integer', minimum: 1, maximum: 999999, description: 'Starting page number', default: 1 },
                 numberingStyle: { type: 'string', enum: ['ARABIC', 'ROMAN_UPPER', 'ROMAN_LOWER', 'LETTER_UPPER', 'LETTER_LOWER'], description: 'Numbering style', default: 'ARABIC' },
             },
             required: ['startPage'],
@@ -301,7 +319,7 @@ export const documentToolDefinitions = [
         inputSchema: {
             type: 'object',
             properties: {
-                cloudName: { type: 'string', description: 'Name for the cloud document' },
+                cloudName: { type: 'string', description: 'Adobe cloud path or document name' },
                 includeAssets: { type: 'boolean', description: 'Include linked assets', default: true },
             },
             required: ['cloudName'],
@@ -313,7 +331,7 @@ export const documentToolDefinitions = [
         inputSchema: {
             type: 'object',
             properties: {
-                cloudDocumentId: { type: 'string', description: 'Cloud document ID' },
+                cloudDocumentId: { type: 'string', description: 'Adobe asset reference or cloudDocumentId returned by save_document_to_cloud' },
             },
             required: ['cloudDocumentId'],
         },
@@ -340,8 +358,11 @@ export const documentToolDefinitions = [
                 baselineGridIncrement: { type: 'string', description: 'Baseline grid increment (e.g., "12pt")' },
                 baselineGridOffset: { type: 'string', description: 'Baseline grid offset (e.g., "0pt")' },
                 baselineGridViewThreshold: { type: 'number', description: 'Baseline grid view threshold' },
-                gridViewThreshold: { type: 'number', description: 'Grid view threshold' },
-                gridAlignment: { type: 'string', enum: ['ALIGN_TO_GRID', 'ALIGN_TO_BASELINE_GRID', 'ALIGN_TO_DOCUMENT_GRID'], description: 'Grid alignment option' },
+                horizontalGridlineDivision: {type:'string', description:'Horizontal grid interval with unit'},
+                verticalGridlineDivision: {type:'string', description:'Vertical grid interval with unit'},
+                horizontalGridSubdivision: {type:'integer', minimum:1},
+                verticalGridSubdivision: {type:'integer', minimum:1},
+                snapToDocumentGrid: {type:'boolean', description:'Snap objects to document grid'},
             },
         },
     },
@@ -358,11 +379,15 @@ export const documentToolDefinitions = [
             properties: {
                 adjustLayout: { type: 'boolean', description: 'Enable/disable adjust layout' },
                 adjustLayoutMargins: { type: 'boolean', description: 'Enable/disable adjust layout margins' },
-                adjustLayoutPageBreaks: { type: 'boolean', description: 'Enable/disable adjust layout page breaks' },
-                adjustLayoutRules: { type: 'string', description: 'Adjust layout rules' },
-                alignDistributeBounds: { type: 'string', enum: ['ALIGN_TO_SELECTION', 'ALIGN_TO_MARGINS', 'ALIGN_TO_PAGE'], description: 'Align distribute bounds' },
-                alignDistributeSpacing: { type: 'string', enum: ['DISTRIBUTE_SPACE_BETWEEN', 'DISTRIBUTE_SPACE_AROUND'], description: 'Align distribute spacing' },
-                smartGuidePreferences: { type: 'boolean', description: 'Enable/disable smart guide preferences' },
+                allowLockedObjectsToAdjust: {type:'boolean'},
+                allowFontSizeAndLeadingAdjustment: {type:'boolean'},
+                imposeFontSizeRestriction: {type:'boolean'},
+                minimumFontSize: {type:'number'},
+                maximumFontSize: {type:'number'},
+                alignDistributeBounds: {type:'string',enum:['ITEM_BOUNDS','MARGIN_BOUNDS','PAGE_BOUNDS','SPREAD_BOUNDS','BLEED_BOUNDS','KEY_OBJECT','ALIGN_TO_SELECTION','ALIGN_TO_PAGE','ALIGN_TO_MARGINS'],description:'Application-wide alignment reference'},
+                distributeSpaceAbsolute: {type:'boolean',description:'Application-wide fixed spacing for distribution'},
+                distributeSpaceAbsoluteMeasurement: {type:'number',description:'Application-wide distribution spacing in current units'},
+                smartGuidePreferences: {type:'boolean',description:'Enable or disable application-wide smart guides'},
             },
         },
     },
@@ -377,7 +402,8 @@ export const documentToolDefinitions = [
                 checkLinks: { type: 'boolean', description: 'Check for broken links', default: true },
                 checkFonts: { type: 'boolean', description: 'Check for missing fonts', default: true },
                 checkImages: { type: 'boolean', description: 'Check for missing images', default: true },
-                checkStyles: { type: 'boolean', description: 'Check for unused styles', default: false },
+                checkOverset: {type:'boolean', description:'Check stories for overset text', default:true},
+                checkStyles: { type: 'boolean', description: 'List paragraph and character styles without direct assignments in story text for review', default: false },
             },
         },
     },
@@ -394,4 +420,4 @@ export const documentToolDefinitions = [
             },
         },
     },
-]; 
+];

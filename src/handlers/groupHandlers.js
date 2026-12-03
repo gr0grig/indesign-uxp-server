@@ -1,310 +1,105 @@
-/**
- * Group management handlers
- */
+import { randomUUID } from 'node:crypto';
 import { ScriptExecutor } from '../core/scriptExecutor.js';
 import { formatResponse, formatErrorResponse } from '../utils/stringUtils.js';
 
+// Runs as one native undo step. Releasing a single-object state reparents
+// the original item and retains its spread coordinates, including rotations.
+function transferNative(itemSpec, parentSpec) {
+    var item = resolve(itemSpec), parent = resolve(parentSpec);
+    var stage = parent.multiStateObjects.add(item.itemLayer, { geometricBounds: item.geometricBounds });
+    stage.addItemsAsState([item]);
+    stage.states.lastItem().releaseAsObject();
+    stage.remove();
+}
+
+async function editGroup(operation, options, undoName) {
+    const {pageIndex, itemIndex, itemIndices, groupIndex} = options;
+    if (!app.documents.length) throw Error('No document open');
+    const doc = app.activeDocument;
+    if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= doc.pages.length) throw Error('Page index out of range');
+    const page = doc.pages.item(pageIndex), items = page.allPageItems;
+    function at(list, index) {
+        if (!Number.isInteger(index) || index < 0 || index >= list.length) throw Error('Item index out of range');
+        return list[index];
+    }
+    function describe(group) {
+        return {id:group.id,name:group.name || 'Unnamed',visible:group.visible,locked:group.locked,
+            geometricBounds:group.geometricBounds,itemCount:group.allPageItems.length};
+    }
+    if (operation === 'list') {
+        const groups = [];
+        items.forEach((item, index) => {
+            if (item.constructor.name === 'Group') groups.push({pageItemIndex:index,...describe(item)});
+        });
+        return {groups,count:groups.length};
+    }
+    if (operation === 'create' || operation === 'selected') {
+        const chosen = operation === 'create' ? itemIndices.map(index=>at(items,index)) : app.selection;
+        if (chosen.length < 2) throw Error('Choose at least two items');
+        const pageIds = new Set(items.map(item=>item.id));
+        const ids = chosen.map(item=>item.id);
+        if (new Set(ids).size !== ids.length || !ids.every(id=>pageIds.has(id))) throw Error('Choose distinct items on the specified page');
+        const parent = chosen[0].parent;
+        if (!chosen.every(item=>item.parent.toSpecifier() === parent.toSpecifier())) throw Error('Selected items must have the same parent');
+        const group = parent.groups.add(chosen);
+        return describe(group);
+    }
+    const group = at(items,groupIndex);
+    if (group.constructor.name !== 'Group') throw Error('Selected item is not a group');
+    if (operation === 'info') {
+        const contents = group.allPageItems.map((item,index)=>({index,type:item.constructor.name,id:item.id,parentId:item.parent.id}));
+        return {...describe(group),contents};
+    }
+    if (operation === 'properties') {
+        const changes = {};
+        for (const key of ['name','visible','locked']) if (options[key] != null) changes[key]=options[key];
+        group.properties = changes;
+        return describe(group);
+    }
+    if (operation === 'ungroup') {
+        const releasedItemCount = group.pageItems.length;
+        group.ungroup();
+        return {releasedItemCount};
+    }
+    const adding = operation === 'add';
+    const item = adding ? at(items,itemIndex) : at(group.allPageItems,itemIndex);
+    const groupId = group.id, itemId = item.id;
+    if (!adding && item.parent.id !== groupId) throw Error('Choose a direct member of this group');
+    if (adding && (itemId === groupId || group.allPageItems.some(x=>x.id === itemId) ||
+        (item.allPageItems || []).some(x=>x.id === groupId))) throw Error('Cannot add a group to itself or re-add its member');
+    const destination = adding ? group : group.parent;
+    if (item.locked || group.locked || item.itemLayer.locked) throw Error('Item, group or layer is locked');
+    const I = require('indesign');
+    try {
+        await app.doScript('('+transferNative.toString()+')(arguments[0],arguments[1])',I.ScriptLanguage.JAVASCRIPT,
+            [item.toSpecifier(),destination.toSpecifier()],I.UndoModes.ENTIRE_SCRIPT,undoName);
+        const moved = page.allPageItems.find(x=>x.id === itemId);
+        if (!moved || moved.parent.id !== destination.id) throw Error('InDesign did not transfer the item to its intended parent');
+    } catch (error) {
+        if (doc.undoHistory[0] === undoName) await doc.undo();
+        throw error;
+    }
+    return adding ? {groupId,itemId} : {groupId,removedItemId:itemId};
+}
+
+async function run(operation, title, args) {
+    const undoName = 'MCP group '+randomUUID();
+    try {
+        const code = transferNative.toString()+'\nreturn await ('+editGroup.toString()+')('+[operation,args,undoName].map(x=>JSON.stringify(x)).join(',')+')';
+        const result = await ScriptExecutor.executeViaUXP(code);
+        return formatResponse({success:true,...result},title);
+    } catch (error) {
+        return formatErrorResponse(error.message,title);
+    }
+}
+
 export class GroupHandlers {
-    /**
-     * Create a group from selected items
-     */
-    static async createGroup(args) {
-        const { pageIndex } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const selection = app.selection;
-            if (!selection || selection.length < 2) return { success: false, error: 'Select at least 2 items to create a group' };
-            let group;
-            try {
-                group = selection[0].group();
-            } catch(e) {
-                try {
-                    group = doc.groups.add(selection);
-                } catch(e2) {
-                    return { success: false, error: 'Failed to create group: ' + e2.message };
-                }
-            }
-            let itemCount = 0;
-            try { itemCount = group.allPageItems.length; } catch(e) {}
-            return { success: true, id: group.id, itemCount };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Create Group")
-            : formatErrorResponse(result?.error || 'Failed to create group', "Create Group");
-    }
-
-    /**
-     * Create a group from specific page items
-     */
-    static async createGroupFromItems(args) {
-        const { pageIndex, itemIndices } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const { SelectionOptions } = require('indesign');
-            const page = doc.pages.item(${pageIndex});
-            const indices = ${JSON.stringify(itemIndices)};
-            if (indices.length < 2) return { success: false, error: 'Need at least 2 items to create a group' };
-            const items = [];
-            for (let i = 0; i < indices.length; i++) {
-                if (indices[i] < (page.allPageItems ? page.allPageItems.length : 0)) {
-                    items.push(page.allPageItems[indices[i]]);
-                }
-            }
-            if (items.length < 2) return { success: false, error: 'Not enough valid items to create a group' };
-            for (let j = 0; j < items.length; j++) {
-                if (j === 0) {
-                    items[j].select(SelectionOptions.replaceWith);
-                } else {
-                    items[j].select(SelectionOptions.addTo);
-                }
-            }
-            let group;
-            try {
-                group = items[0].group();
-            } catch(e) {
-                try {
-                    group = doc.groups.add(items);
-                } catch(e2) {
-                    return { success: false, error: 'Failed to create group: ' + e2.message };
-                }
-            }
-            let itemCount = 0;
-            try { itemCount = group.allPageItems.length; } catch(e) {}
-            return { success: true, id: group.id, itemCount };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Create Group From Items")
-            : formatErrorResponse(result?.error || 'Failed to create group from items', "Create Group From Items");
-    }
-
-    /**
-     * Ungroup a group
-     */
-    static async ungroup(args) {
-        const { pageIndex, groupIndex } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const page = doc.pages.item(${pageIndex});
-            if (${groupIndex} < 0 || ${groupIndex} >= (page.allPageItems ? page.allPageItems.length : 0)) return { success: false, error: 'Group index out of range' };
-            const item = page.allPageItems[${groupIndex}];
-            let isGroup = false;
-            try {
-                isGroup = typeof item.pageItems !== 'undefined' || item.constructor?.name === 'Group';
-            } catch(e) {}
-            if (!isGroup) return { success: false, error: 'Selected item is not a group' };
-            let itemCount = 0;
-            try { itemCount = item.allPageItems.length; } catch(e) {}
-            try {
-                item.ungroup();
-            } catch(e) {
-                return { success: false, error: 'Failed to ungroup: ' + e.message };
-            }
-            return { success: true, releasedItemCount: itemCount };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Ungroup")
-            : formatErrorResponse(result?.error || 'Failed to ungroup', "Ungroup");
-    }
-
-    /**
-     * Get group information
-     */
-    static async getGroupInfo(args) {
-        const { pageIndex, groupIndex } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const page = doc.pages.item(${pageIndex});
-            if (${groupIndex} < 0 || ${groupIndex} >= (page.allPageItems ? page.allPageItems.length : 0)) return { success: false, error: 'Group index out of range' };
-            const item = page.allPageItems[${groupIndex}];
-            let isGroup = false;
-            try {
-                isGroup = typeof item.pageItems !== 'undefined' || item.constructor?.name === 'Group';
-            } catch(e) {}
-            if (!isGroup) return { success: false, error: 'Selected item is not a group' };
-            const contents = [];
-            try {
-                for (let i = 0; i < (item.allPageItems ? item.allPageItems.length : 0); i++) {
-                    const groupItem = item.allPageItems[i];
-                    let type = 'Unknown';
-                    try { type = groupItem.constructor?.name || 'Unknown'; } catch(e) {}
-                    contents.push({ index: i, type, id: groupItem.id });
-                }
-            } catch(e) {}
-            return {
-                success: true,
-                name: item.name || 'Unnamed',
-                id: item.id,
-                visible: item.visible,
-                locked: item.locked,
-                geometricBounds: item.geometricBounds,
-                itemCount: contents.length,
-                contents
-            };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Get Group Info")
-            : formatErrorResponse(result?.error || 'Failed to get group info', "Get Group Info");
-    }
-
-    /**
-     * Add item to group
-     */
-    static async addItemToGroup(args) {
-        const { pageIndex, groupIndex, itemIndex } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const page = doc.pages.item(${pageIndex});
-            if (${groupIndex} < 0 || ${groupIndex} >= (page.allPageItems ? page.allPageItems.length : 0)) return { success: false, error: 'Group index out of range' };
-            const group = page.allPageItems[${groupIndex}];
-            let isGroup = false;
-            try {
-                isGroup = typeof group.pageItems !== 'undefined' || group.constructor?.name === 'Group';
-            } catch(e) {}
-            if (!isGroup) return { success: false, error: 'Selected item is not a group' };
-            if (${itemIndex} < 0 || ${itemIndex} >= (page.allPageItems ? page.allPageItems.length : 0)) return { success: false, error: 'Item index out of range' };
-            const item = page.allPageItems[${itemIndex}];
-            try {
-                group.add(item);
-            } catch(e) {
-                return { success: false, error: 'Failed to add item to group: ' + e.message };
-            }
-            return { success: true, groupId: group.id, itemId: item.id };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Add Item to Group")
-            : formatErrorResponse(result?.error || 'Failed to add item to group', "Add Item to Group");
-    }
-
-    /**
-     * Remove item from group
-     */
-    static async removeItemFromGroup(args) {
-        const { pageIndex, groupIndex, itemIndex } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const page = doc.pages.item(${pageIndex});
-            if (${groupIndex} < 0 || ${groupIndex} >= (page.allPageItems ? page.allPageItems.length : 0)) return { success: false, error: 'Group index out of range' };
-            const group = page.allPageItems[${groupIndex}];
-            let isGroup = false;
-            try {
-                isGroup = typeof group.pageItems !== 'undefined' || group.constructor?.name === 'Group';
-            } catch(e) {}
-            if (!isGroup) return { success: false, error: 'Selected item is not a group' };
-            let groupItems;
-            try { groupItems = group.allPageItems; } catch(e) { return { success: false, error: 'Cannot access group items' }; }
-            if (${itemIndex} < 0 || ${itemIndex} >= groupItems.length) return { success: false, error: 'Item index out of range in group' };
-            const item = groupItems[${itemIndex}];
-            const itemId = item.id;
-            try {
-                group.remove(item);
-            } catch(e) {
-                return { success: false, error: 'Failed to remove item from group: ' + e.message };
-            }
-            return { success: true, groupId: group.id, removedItemId: itemId };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Remove Item from Group")
-            : formatErrorResponse(result?.error || 'Failed to remove item from group', "Remove Item from Group");
-    }
-
-    /**
-     * List all groups on a page
-     */
-    static async listGroups(args) {
-        const { pageIndex } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const page = doc.pages.item(${pageIndex});
-            const groups = [];
-            for (let i = 0; i < (page.allPageItems ? page.allPageItems.length : 0); i++) {
-                const item = page.allPageItems[i];
-                let isGroup = false;
-                try {
-                    isGroup = typeof item.pageItems !== 'undefined' || item.constructor?.name === 'Group';
-                } catch(e) {}
-                if (isGroup) {
-                    let itemCount = 0;
-                    try { itemCount = item.allPageItems.length; } catch(e) {}
-                    groups.push({
-                        pageItemIndex: i,
-                        name: item.name || 'Unnamed',
-                        id: item.id,
-                        visible: item.visible,
-                        locked: item.locked,
-                        itemCount,
-                        geometricBounds: item.geometricBounds
-                    });
-                }
-            }
-            return { success: true, groups, count: groups.length };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "List Groups")
-            : formatErrorResponse(result?.error || 'Failed to list groups', "List Groups");
-    }
-
-    /**
-     * Set group properties
-     */
-    static async setGroupProperties(args) {
-        const { pageIndex, groupIndex, visible, locked, name } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const page = doc.pages.item(${pageIndex});
-            if (${groupIndex} < 0 || ${groupIndex} >= (page.allPageItems ? page.allPageItems.length : 0)) return { success: false, error: 'Group index out of range' };
-            const group = page.allPageItems[${groupIndex}];
-            let isGroup = false;
-            try {
-                isGroup = typeof group.pageItems !== 'undefined' || group.constructor?.name === 'Group';
-            } catch(e) {}
-            if (!isGroup) return { success: false, error: 'Selected item is not a group' };
-            if (${visible} !== null && ${visible} !== undefined) group.visible = ${visible};
-            if (${locked} !== null && ${locked} !== undefined) group.locked = ${locked};
-            if (${JSON.stringify(name)} !== null && ${JSON.stringify(name)} !== undefined) group.name = ${JSON.stringify(name)};
-            return { success: true, id: group.id, name: group.name, visible: group.visible, locked: group.locked };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Set Group Properties")
-            : formatErrorResponse(result?.error || 'Failed to set group properties', "Set Group Properties");
-    }
+    static createGroup(args) { return run('selected','Create Group',args); }
+    static createGroupFromItems(args) { return run('create','Create Group From Items',args); }
+    static listGroups(args) { return run('list','List Groups',args); }
+    static getGroupInfo(args) { return run('info','Get Group Info',args); }
+    static setGroupProperties(args) { return run('properties','Set Group Properties',args); }
+    static ungroup(args) { return run('ungroup','Ungroup',args); }
+    static addItemToGroup(args) { return run('add','Add Item to Group',args); }
+    static removeItemFromGroup(args) { return run('remove','Remove Item from Group',args); }
 }

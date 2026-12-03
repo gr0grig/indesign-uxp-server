@@ -1,13 +1,3 @@
-/**
- * Color resolution utilities.
- *
- * InDesign's scripting API has no direct RGB color space usable from these
- * generated scripts (ColorModel/ColorSpace enums throw ReferenceError inside
- * the UXP sandbox). doc.colors.add({name}) defaults to CMYK process color,
- * so hex input is converted to CMYK in Node before being embedded as literal
- * numbers — the same approach createColorSwatch already uses successfully.
- */
-
 const HEX_PATTERN = /^#([0-9a-fA-F]{6})$/;
 
 /**
@@ -18,9 +8,11 @@ const HEX_PATTERN = /^#([0-9a-fA-F]{6})$/;
 export function hexToCmyk(hex) {
     const match = HEX_PATTERN.exec(hex);
     if (!match) throw new Error(`Invalid hex color: ${hex}`);
-    const r = parseInt(match[1].slice(0, 2), 16) / 255;
-    const g = parseInt(match[1].slice(2, 4), 16) / 255;
-    const b = parseInt(match[1].slice(4, 6), 16) / 255;
+    return rgbToCmyk(...match[1].match(/../g).map(channel=>parseInt(channel,16)));
+}
+
+export function rgbToCmyk(red, green, blue) {
+    const [r,g,b] = [red,green,blue].map(channel=>channel/255);
 
     const max = Math.max(r, g, b);
     const k = 1 - max;
@@ -36,44 +28,24 @@ export function hexToCmyk(hex) {
     };
 }
 
-/**
- * Generates a UXP script fragment that resolves `colorValue` (hex or swatch
- * name) to a Color object bound to `varName`, or null if it can't be
- * resolved. Never throws — callers must guard on `${varName}` before use.
- *
- * Hex colors get an auto-created/reused swatch named "Hex RRGGBB" so repeat
- * calls with the same hex don't pile up duplicate swatches.
- *
- * @param {string} varName - JS variable name to bind the result to (must be a valid identifier, unique in the surrounding scope)
- * @param {string|undefined|null} colorValue - hex string or existing swatch name
- * @returns {string} UXP script fragment
- */
-export function colorResolverSnippet(varName, colorValue) {
-    if (!colorValue) return `let ${varName} = null;`;
-
-    const match = HEX_PATTERN.exec(colorValue);
-    if (match) {
-        const { cyan, magenta, yellow, black } = hexToCmyk(colorValue);
-        const swatchName = `Hex ${match[1].toUpperCase()}`;
-        return `
-            let ${varName} = null;
-            try {
-                ${varName} = doc.colors.itemByName(${JSON.stringify(swatchName)});
-                if (!${varName}.isValid) throw new Error('missing');
-            } catch (e) {
-                try {
-                    ${varName} = doc.colors.add({ name: ${JSON.stringify(swatchName)} });
-                    ${varName}.colorValue = [${cyan}, ${magenta}, ${yellow}, ${black}];
-                } catch (e2) { ${varName} = null; }
-            }
-        `;
+// Runs in the InDesign UXP context. Retain the document's existing swatches by name.
+export function resolveSwatch(doc, value, created) {
+    if (!value) return null;
+    const hex = /^#([0-9a-f]{6})$/i.exec(value);
+    const name = hex ? 'Hex ' + hex[1].toUpperCase() : value;
+    let swatch = doc.swatches.itemByName(name);
+    if (swatch.isValid) return swatch;
+    if (!hex) {
+        swatch = doc.swatches.itemByName(name.replace(/^\[(.*)\]$/, '$1'));
+        return swatch.isValid ? swatch : null;
     }
+    const {ColorModel,ColorSpace} = require('indesign');
+    const rgb = hex[1].match(/../g).map(channel => parseInt(channel,16));
+    swatch = doc.colors.add({name, model:ColorModel.PROCESS, space:ColorSpace.RGB, colorValue:rgb});
+    if (created) created.push(swatch);
+    return swatch;
+}
 
-    return `
-        let ${varName} = null;
-        try {
-            ${varName} = doc.colors.itemByName(${JSON.stringify(colorValue)});
-            if (!${varName}.isValid) ${varName} = null;
-        } catch (e) { ${varName} = null; }
-    `;
+export function colorResolverSnippet(varName, colorValue) {
+    return `const ${varName} = (${resolveSwatch.toString()})(doc, ${JSON.stringify(colorValue)});`;
 }

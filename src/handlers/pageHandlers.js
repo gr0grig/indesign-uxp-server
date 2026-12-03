@@ -1,37 +1,67 @@
+import { runLayoutCommand } from './layoutCommands.js';
 /**
  * Page management handlers
  */
+import { pageGeometry } from './pageGeometry.js';
 import { ScriptExecutor } from '../core/scriptExecutor.js';
 import { formatResponse, formatErrorResponse } from '../utils/stringUtils.js';
-import { colorResolverSnippet } from '../utils/colorUtils.js';
+import { resolveSwatch } from '../utils/colorUtils.js';
+
+async function changePageOrder(action, title, args) {
+    const {pageIndex, binding = 'DEFAULT_VALUE'} = args;
+    const position = args.position ?? args.newPosition ?? 'AT_END';
+    const reference = action === 'add' ? (args.referencePage ?? 0) : args.referencePageIndex;
+    const relative = position === 'BEFORE' || position === 'AFTER';
+    if (!['AT_END','AT_BEGINNING','BEFORE','AFTER'].includes(position) ||
+        (action !== 'add' && (!Number.isInteger(pageIndex) || pageIndex < 0)) ||
+        (relative && (!Number.isInteger(reference) || reference < 0)) ||
+        (action === 'move' && !['DEFAULT_VALUE','LEFT_ALIGN','RIGHT_ALIGN'].includes(binding))) {
+        return formatErrorResponse('Invalid page index, reference, position or binding', title);
+    }
+    const options = {action, pageIndex, reference, position, relative, binding};
+    const result = await ScriptExecutor.executeViaUXP(`
+        const o = ${JSON.stringify(options)};
+        const I = require('indesign');
+        if (!app.documents.length) throw Error('No document open');
+        const pages = app.activeDocument.pages;
+        if (o.pageIndex >= pages.length || (o.relative && o.reference >= pages.length)) {
+            throw Error('Page index out of range');
+        }
+        const loc = I.LocationOptions[o.position];
+        const ref = o.relative ? pages.itemByID(pages.item(o.reference).id) : undefined;
+        let page;
+        if (o.action === 'add') {
+            page = pages.add(loc,ref);
+            // On facing pages, add(BEFORE) can insert before the entire spread.
+            if (o.relative && page.documentOffset !== o.reference + Number(o.position === 'AFTER')) {
+                page = pages.itemByID(page.id);
+                try { page.move(loc,ref); }
+                catch (error) { page.remove(); throw error; }
+            }
+        } else {
+            const id = pages.item(o.pageIndex).id;
+            const source = pages.itemByID(id);
+            if (o.action === 'duplicate') {
+                page = source.duplicate(loc,ref);
+            } else {
+                if (ref && id === ref.id) throw Error('A page cannot move relative to itself');
+                source.move(loc,ref,I.BindingOptions[o.binding]);
+                page = pages.itemByID(id);
+            }
+        }
+        const info = {success:true, pageId:page.id, pageIndex:page.documentOffset, name:page.name, totalPages:pages.length};
+        if (o.action === 'duplicate') info.newPageIndex = info.pageIndex;
+        return info;
+    `);
+    return formatResponse(result, title);
+}
 
 export class PageHandlers {
     /**
      * Add a new page to the document
      */
     static async addPage(args) {
-        const { position = 'AT_END', referencePage = 0 } = args;
-
-        const code = `
-            const { LocationOptions } = require('indesign');
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            const locMap = {
-                AT_END: LocationOptions.atEnd,
-                AT_BEGINNING: LocationOptions.atBeginning,
-                BEFORE: LocationOptions.before,
-                AFTER: LocationOptions.after
-            };
-            const loc = locMap[${JSON.stringify(position)}] || LocationOptions.atEnd;
-            const refPage = doc.pages.item(${referencePage});
-            const page = doc.pages.add(loc, refPage);
-            return { success: true, pageIndex: page.documentOffset, name: page.name, totalPages: doc.pages.length };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Add Page")
-            : formatErrorResponse(result?.error || 'Failed to add page', "Add Page");
+        return changePageOrder('add', 'Add Page', args);
     }
 
     /**
@@ -39,6 +69,7 @@ export class PageHandlers {
      */
     static async getPageInfo(args) {
         const { pageIndex } = args;
+        if (!Number.isInteger(pageIndex)) throw Error('Invalid page index');
 
         const code = `
             if (app.documents.length === 0) return { success: false, error: 'No document open' };
@@ -52,10 +83,12 @@ export class PageHandlers {
                 label: page.label,
                 bounds: page.bounds,
                 side: String(page.side),
-                appliedMaster: page.appliedMaster ? page.appliedMaster.name : 'None',
+                appliedMaster: page.appliedMaster?.isValid ? page.appliedMaster.name : 'None',
                 pageColor: String(page.pageColor),
                 optionalPage: page.optionalPage,
-                layoutRule: String(page.layoutRule)
+                layoutRule: String(page.layoutRule),
+                snapshotBlendingMode: String(page.snapshotBlendingMode),
+                appliedTrapPreset: page.appliedTrapPreset.name
             };
         `;
 
@@ -70,12 +103,13 @@ export class PageHandlers {
      */
     static async navigateToPage(args) {
         const { pageIndex } = args;
+        if (!Number.isInteger(pageIndex)) throw Error('Invalid page index');
 
         const code = `
             if (app.documents.length === 0) return { success: false, error: 'No document open' };
             const doc = app.activeDocument;
             if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            doc.pages.item(${pageIndex}).select();
+            doc.layoutWindows.item(0).activePage = doc.pages.item(${pageIndex});
             return { success: true, pageIndex: ${pageIndex} };
         `;
 
@@ -90,11 +124,13 @@ export class PageHandlers {
      */
     static async deletePage(args) {
         const { pageIndex } = args;
+        if (!Number.isInteger(pageIndex)) throw Error('Invalid page index');
 
         const code = `
             if (app.documents.length === 0) return { success: false, error: 'No document open' };
             const doc = app.activeDocument;
             if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
+            if (doc.pages.length < 2) throw Error('Cannot delete the only page');
             doc.pages.item(${pageIndex}).remove();
             return { success: true, totalPages: doc.pages.length };
         `;
@@ -109,50 +145,14 @@ export class PageHandlers {
      * Duplicate a specific page
      */
     static async duplicatePage(args) {
-        const { pageIndex } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const originalPage = doc.pages.item(${pageIndex});
-            const newPage = originalPage.duplicate();
-            return { success: true, newPageIndex: newPage.documentOffset, totalPages: doc.pages.length };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Duplicate Page")
-            : formatErrorResponse(result?.error || 'Failed to duplicate page', "Duplicate Page");
+        return changePageOrder('duplicate', 'Duplicate Page', args);
     }
 
     /**
      * Move a page to a different position
      */
     static async movePage(args) {
-        const { pageIndex, newPosition } = args;
-
-        const code = `
-            const { LocationOptions } = require('indesign');
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const page = doc.pages.item(${pageIndex});
-            const locMap = {
-                AT_END: LocationOptions.atEnd,
-                AT_BEGINNING: LocationOptions.atBeginning,
-                BEFORE: LocationOptions.before,
-                AFTER: LocationOptions.after
-            };
-            const loc = locMap[${JSON.stringify(newPosition)}] || LocationOptions.atEnd;
-            page.move(loc);
-            return { success: true, pageIndex: page.documentOffset };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Move Page")
-            : formatErrorResponse(result?.error || 'Failed to move page', "Move Page");
+        return changePageOrder('move', 'Move Page', args);
     }
 
     /**
@@ -169,7 +169,7 @@ export class PageHandlers {
                     index: i,
                     name: page.name,
                     label: page.label,
-                    appliedMaster: page.appliedMaster ? page.appliedMaster.name : 'None'
+                    appliedMaster: page.appliedMaster?.isValid ? page.appliedMaster.name : 'None'
                 });
             }
             return { success: true, totalPages: doc.pages.length, pages };
@@ -187,22 +187,43 @@ export class PageHandlers {
      * Set properties for a page
      */
     static async setPageProperties(args) {
-        const { pageIndex, label, pageColor, optionalPage, layoutRule, snapshotBlendingMode, appliedTrapPreset } = args;
-
         const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
+            const a = ${JSON.stringify(args)}, I = require('indesign');
+            if (!app.documents.length) throw Error('Open a document first');
             const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const page = doc.pages.item(${pageIndex});
-            ${label !== undefined ? `page.label = ${JSON.stringify(label)};` : ''}
-            ${pageColor !== undefined ? `page.pageColor = ${JSON.stringify(pageColor)};` : ''}
-            ${optionalPage !== undefined ? `page.optionalPage = ${optionalPage};` : ''}
-            ${layoutRule !== undefined ? `page.layoutRule = ${JSON.stringify(layoutRule)};` : ''}
-            ${snapshotBlendingMode !== undefined ? `page.snapshotBlendingMode = ${JSON.stringify(snapshotBlendingMode)};` : ''}
-            ${appliedTrapPreset !== undefined ? `page.appliedTrapPreset = ${JSON.stringify(appliedTrapPreset)};` : ''}
-            return { success: true };
+            if (!Number.isInteger(a.pageIndex) || a.pageIndex<0 || a.pageIndex>=doc.pages.length) throw Error('Invalid page index');
+            const page = doc.pages.item(a.pageIndex);
+            const props = {};
+            if (a.label !== undefined) props.label = a.label;
+            if (a.optionalPage !== undefined) props.optionalPage = a.optionalPage;
+            if (a.pageColor !== undefined) {
+                const text = a.pageColor.trim();
+                const rgb = text.split(',').map(s=>s.trim());
+                const value = rgb.length===3 && rgb.every(v=>v!=='' && Number.isFinite(+v) && +v>=0 && +v<=255) ? rgb.map(Number) :
+                    I.UIColors[text.toUpperCase()] ?? I.PageColorOptions[text.toUpperCase()];
+                if (value==null) throw Error('Unknown page color: '+text);
+                props.pageColor = value;
+            }
+            for (const [key,type] of [['layoutRule',I.LayoutRuleOptions],['snapshotBlendingMode',I.SnapshotBlendingModes]]) {
+                if (a[key]===undefined) continue;
+                if (type[a[key]]==null) throw Error('Invalid '+key);
+                props[key] = type[a[key]];
+            }
+            if (a.appliedTrapPreset !== undefined) {
+                let preset = doc.trapPresets.itemByName(a.appliedTrapPreset);
+                if (!preset.isValid) {
+                    preset = Array.from({length:doc.trapPresets.length},(_,i)=>doc.trapPresets.item(i))
+                        .find(item=>item.name === a.appliedTrapPreset);
+                }
+                if (!preset?.isValid) throw Error('Unknown trap preset: '+a.appliedTrapPreset);
+                props.appliedTrapPreset = preset;
+            }
+            const original = {};
+            for (const key of Object.keys(props)) original[key] = page[key];
+            try {page.properties = props;}
+            catch (error) {page.properties = original; throw error;}
+            return {success:true,pageId:page.id};
         `;
-
         const result = await ScriptExecutor.executeViaUXP(code);
         return result?.success
             ? formatResponse(result, "Set Page Properties")
@@ -213,111 +234,28 @@ export class PageHandlers {
      * Adjust page layout with new dimensions and margins
      */
     static async adjustPageLayout(args) {
-        const {
-            pageIndex, width, height,
-            bleedInside, bleedTop, bleedOutside, bleedBottom,
-            leftMargin, topMargin, rightMargin, bottomMargin
-        } = args;
-
-        const code = `
-            const { CoordinateSpaces, AnchorPoint, ResizeMethods } = require('indesign');
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const page = doc.pages.item(${pageIndex});
-            ${width !== undefined ? `page.resize(CoordinateSpaces.pasteboardCoordinates, AnchorPoint.centerAnchor, ResizeMethods.replacingCurrentDimensionsWith, ${width}, ${height !== undefined ? height : width});` : ''}
-            ${leftMargin !== undefined ? `page.marginPreferences.left = ${leftMargin};` : ''}
-            ${topMargin !== undefined ? `page.marginPreferences.top = ${topMargin};` : ''}
-            ${rightMargin !== undefined ? `page.marginPreferences.right = ${rightMargin};` : ''}
-            ${bottomMargin !== undefined ? `page.marginPreferences.bottom = ${bottomMargin};` : ''}
-            ${bleedInside !== undefined ? `page.bleedBoxPreferences.inside = ${bleedInside};` : ''}
-            ${bleedTop !== undefined ? `page.bleedBoxPreferences.top = ${bleedTop};` : ''}
-            ${bleedOutside !== undefined ? `page.bleedBoxPreferences.outside = ${bleedOutside};` : ''}
-            ${bleedBottom !== undefined ? `page.bleedBoxPreferences.bottom = ${bleedBottom};` : ''}
-            return { success: true };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Adjust Page Layout")
-            : formatErrorResponse(result?.error || 'Failed to adjust page layout', "Adjust Page Layout");
+        return pageGeometry('adjust', args, 'Adjust Page Layout');
     }
 
     /**
      * Resize a page
      */
     static async resizePage(args) {
-        const {
-            pageIndex, width, height,
-            resizeMethod = 'replacingCurrentDimensionsWith',
-            anchorPoint = 'centerAnchor',
-            coordinateSpace = 'pasteboardCoordinates'
-        } = args;
-
-        const code = `
-            const { CoordinateSpaces, AnchorPoint, ResizeMethods } = require('indesign');
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const page = doc.pages.item(${pageIndex});
-            page.resize(
-                CoordinateSpaces[${JSON.stringify(coordinateSpace)}],
-                AnchorPoint[${JSON.stringify(anchorPoint)}],
-                ResizeMethods[${JSON.stringify(resizeMethod)}],
-                ${width},
-                ${height}
-            );
-            return { success: true };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Resize Page")
-            : formatErrorResponse(result?.error || 'Failed to resize page', "Resize Page");
+        return pageGeometry('resize', args, 'Resize Page');
     }
 
     /**
      * Place a file on a page
      */
     static async placeFileOnPage(args) {
-        const { pageIndex, filePath, x = 10, y = 10, layerName, showingOptions = false, autoflowing = false } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const page = doc.pages.item(${pageIndex});
-            ${layerName !== undefined ? `const layer = doc.layers.itemByName(${JSON.stringify(layerName)});` : ''}
-            const placedItems = page.place(${JSON.stringify(filePath)}, [${x}, ${y}], ${showingOptions}, ${autoflowing}${layerName !== undefined ? ', layer' : ''});
-            return { success: true, itemCount: placedItems ? placedItems.length : 1 };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Place File on Page")
-            : formatErrorResponse(result?.error || 'Failed to place file on page', "Place File on Page");
+        return runLayoutCommand('place_file_on_page', args);
     }
 
     /**
      * Place XML content on a page
      */
     static async placeXmlOnPage(args) {
-        const { pageIndex, xmlElementName, x = 10, y = 10, autoflowing = false } = args;
-
-        const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const page = doc.pages.item(${pageIndex});
-            const xmlElement = doc.xmlElements.itemByName(${JSON.stringify(xmlElementName)});
-            const placedItem = page.place(xmlElement, [${x}, ${y}], false, ${autoflowing});
-            return { success: true };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Place XML on Page")
-            : formatErrorResponse(result?.error || 'Failed to place XML on page', "Place XML on Page");
+        return runLayoutCommand('place_xml_on_page', args);
     }
 
     /**
@@ -325,13 +263,14 @@ export class PageHandlers {
      */
     static async snapshotPageLayout(args) {
         const { pageIndex } = args;
+        if (!Number.isInteger(pageIndex)) throw Error('Invalid page index');
 
         const code = `
             if (app.documents.length === 0) return { success: false, error: 'No document open' };
             const doc = app.activeDocument;
             if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
             const page = doc.pages.item(${pageIndex});
-            page.createLayoutSnapshot();
+            page.snapshotCurrentLayout();
             return { success: true };
         `;
 
@@ -346,6 +285,7 @@ export class PageHandlers {
      */
     static async deletePageLayoutSnapshot(args) {
         const { pageIndex } = args;
+        if (!Number.isInteger(pageIndex)) throw Error('Invalid page index');
 
         const code = `
             if (app.documents.length === 0) return { success: false, error: 'No document open' };
@@ -367,6 +307,7 @@ export class PageHandlers {
      */
     static async deleteAllPageLayoutSnapshots(args) {
         const { pageIndex } = args;
+        if (!Number.isInteger(pageIndex)) throw Error('Invalid page index');
 
         const code = `
             if (app.documents.length === 0) return { success: false, error: 'No document open' };
@@ -387,64 +328,22 @@ export class PageHandlers {
      * Reframe (resize) a page
      */
     static async reframePage(args) {
-        const { pageIndex, x1, y1, x2, y2, coordinateSpace = 'pasteboardCoordinates' } = args;
-
-        const code = `
-            const { CoordinateSpaces } = require('indesign');
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const page = doc.pages.item(${pageIndex});
-            page.reframe(CoordinateSpaces[${JSON.stringify(coordinateSpace)}], [${x1}, ${y1}, ${x2}, ${y2}]);
-            return { success: true };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Reframe Page")
-            : formatErrorResponse(result?.error || 'Failed to reframe page', "Reframe Page");
+        return pageGeometry('reframe', args, 'Reframe Page');
     }
 
     /**
      * Create guides on a page
      */
     static async createPageGuides(args) {
-        const {
-            pageIndex,
-            numberOfRows = 0,
-            numberOfColumns = 0,
-            rowGutter = 5,
-            columnGutter = 5,
-            guideColor = 'blue',
-            fitMargins = true,
-            removeExisting = false,
-            layerName
-        } = args;
-
-        const code = `
-            const { GuideColor } = require('indesign');
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
-            const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const page = doc.pages.item(${pageIndex});
-            ${removeExisting ? 'page.guides.everyItem().remove();' : ''}
-            ${layerName !== undefined ? `const layer = doc.layers.itemByName(${JSON.stringify(layerName)});` : ''}
-            const color = GuideColor[${JSON.stringify(guideColor.toLowerCase())}] || GuideColor.blue;
-            page.createGuides(${numberOfRows}, ${numberOfColumns}, ${rowGutter}, ${columnGutter}, color, ${fitMargins}${layerName !== undefined ? ', layer' : ''});
-            return { success: true };
-        `;
-
-        const result = await ScriptExecutor.executeViaUXP(code);
-        return result?.success
-            ? formatResponse(result, "Create Page Guides")
-            : formatErrorResponse(result?.error || 'Failed to create page guides', "Create Page Guides");
+        return pageGeometry('guides', args, 'Create Page Guides');
     }
 
     /**
      * Select a page
      */
     static async selectPage(args) {
-        const { pageIndex, selectionMode = 'replaceWith' } = args;
+        const { pageIndex, selectionMode = 'REPLACE_WITH' } = args;
+        if (!Number.isInteger(pageIndex)) throw Error('Invalid page index');
 
         const code = `
             const { SelectionOptions } = require('indesign');
@@ -452,7 +351,7 @@ export class PageHandlers {
             const doc = app.activeDocument;
             if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
             const page = doc.pages.item(${pageIndex});
-            page.select(SelectionOptions[${JSON.stringify(selectionMode)}] || SelectionOptions.replaceWith);
+            page.select(SelectionOptions[${JSON.stringify(selectionMode)}] || SelectionOptions.REPLACE_WITH);
             return { success: true };
         `;
 
@@ -467,6 +366,7 @@ export class PageHandlers {
      */
     static async getPageContentSummary(args) {
         const { pageIndex } = args;
+        if (!Number.isInteger(pageIndex)) throw Error('Invalid page index');
 
         const code = `
             if (app.documents.length === 0) return { success: false, error: 'No document open' };
@@ -479,7 +379,7 @@ export class PageHandlers {
                 textFrames: page.textFrames?.length ?? 0,
                 rectangles: page.rectangles?.length ?? 0,
                 ellipses: page.ovals?.length ?? 0,
-                graphics: page.graphics?.length ?? 0,
+                graphics: page.allGraphics.length,
                 groups: page.groups?.length ?? 0,
                 totalItems: page.allPageItems ? page.allPageItems.length : (page.pageItems ? page.pageItems.length : 0)
             };
@@ -497,25 +397,39 @@ export class PageHandlers {
     static async setPageBackground(args) {
         const { pageIndex = 0, backgroundColor = '#ffffff', opacity = 100 } = args;
 
+        if (!Number.isInteger(pageIndex) || pageIndex < 0 || !Number.isFinite(opacity) || opacity < 0 || opacity > 100) {
+            return formatErrorResponse('Invalid page index or opacity','Set Page Background');
+        }
         const code = `
-            if (app.documents.length === 0) return { success: false, error: 'No document open' };
+            const I = require('indesign');
+            if (!app.documents.length) throw Error('Open a document first');
             const doc = app.activeDocument;
-            if (${pageIndex} < 0 || ${pageIndex} >= doc.pages.length) return { success: false, error: 'Page index out of range' };
-            const page = doc.pages.item(${pageIndex});
-            const pageBounds = page.bounds;
-            const pageWidth = pageBounds[3] - pageBounds[1];
-            const pageHeight = pageBounds[2] - pageBounds[0];
-            const backgroundRect = page.rectangles.add();
-            backgroundRect.geometricBounds = [0, 0, pageHeight, pageWidth];
-            ${colorResolverSnippet('_bgColor', backgroundColor)}
-            if (!_bgColor) {
-                ${colorResolverSnippet('_bgColorFallback', '#ffffff')}
-                _bgColor = _bgColorFallback;
-            }
-            if (_bgColor) backgroundRect.fillColor = _bgColor;
-            backgroundRect.transparencySettings.blendingSettings.opacity = ${opacity};
-            backgroundRect.sendToBack();
-            return { success: true, backgroundColor: ${JSON.stringify(backgroundColor)}, opacity: ${opacity} };
+            if (${pageIndex} >= doc.pages.length) throw Error('Page index out of range');
+            const page = doc.pages.item(${pageIndex}), active = doc.activeLayer;
+            const createdColors = [];
+            let rect, createdLayer;
+            try {
+                const color = (${resolveSwatch.toString()})(doc,${JSON.stringify(backgroundColor)},createdColors);
+                if (!color) throw Error('Unknown background swatch');
+                let layer = doc.layers.lastItem();
+                if (layer.locked || !layer.visible || !layer.printable) {
+                    createdLayer = doc.layers.add();
+                    createdLayer.move(I.LocationOptions.AT_END);
+                    layer = createdLayer;
+                }
+                rect = page.rectangles.add(layer);
+                rect.geometricBounds = page.bounds;
+                rect.strokeWeight = 0;
+                rect.fillColor = color;
+                rect.transparencySettings.blendingSettings.opacity = ${opacity};
+                rect.sendToBack();
+                return {success:true, backgroundColor:${JSON.stringify(backgroundColor)}, opacity:${opacity}, frameId:rect.id};
+            } catch(error) {
+                if (rect?.isValid) rect.remove();
+                if (createdLayer?.isValid) createdLayer.remove();
+                for (const swatch of createdColors) if (swatch.isValid) swatch.remove();
+                throw error;
+            } finally { if (doc.activeLayer.id !== active.id) doc.activeLayer = active; }
         `;
 
         const result = await ScriptExecutor.executeViaUXP(code);
